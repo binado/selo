@@ -14,21 +14,29 @@ use crate::{Algorithm, Digest, Entry, LockfileError, Meta, RelPath, Values, grap
 
 /// The state of a recorded output.
 ///
-/// When several apply, the first in this order wins: `Missing`, `Drifted`,
-/// `Stale`, `Tainted`, `Fresh`.
+/// When several apply, the greatest wins. The order is precedence, from
+/// least to most severe: `Fresh < Tainted < Stale < Drifted < Missing`, so
+/// the [`max`](Iterator::max) of several statuses is the one to report.
+///
+/// ```
+/// use selo::Status;
+///
+/// let worst = [Status::Tainted, Status::Missing, Status::Stale].into_iter().max();
+/// assert_eq!(worst, Some(Status::Missing));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Status {
     /// The output and all its inputs match the lockfile.
     Fresh,
+    /// The output is otherwise fresh, but its metadata or an upstream
+    /// output's metadata is [tainted](Meta::tainted).
+    Tainted,
     /// A source or value changed, or an upstream output is stale or drifted.
     Stale,
     /// The output file no longer matches its recorded digest.
     Drifted,
-    /// The output is otherwise fresh, but its metadata or an upstream
-    /// output's metadata is [tainted](Meta::tainted).
-    Tainted,
     /// The output file does not exist.
     Missing,
 }
@@ -37,9 +45,9 @@ impl Status {
     fn as_str(self) -> &'static str {
         match self {
             Self::Fresh => "fresh",
+            Self::Tainted => "tainted",
             Self::Stale => "stale",
             Self::Drifted => "drifted",
-            Self::Tainted => "tainted",
             Self::Missing => "missing",
         }
     }

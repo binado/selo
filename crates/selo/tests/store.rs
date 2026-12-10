@@ -627,6 +627,27 @@ fn status_precedence_is_missing_drifted_stale_tainted_fresh() {
 }
 
 #[test]
+fn status_order_is_precedence() {
+    let ascending = [
+        Status::Fresh,
+        Status::Tainted,
+        Status::Stale,
+        Status::Drifted,
+        Status::Missing,
+    ];
+    assert!(ascending.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut shuffled = [
+        Status::Stale,
+        Status::Missing,
+        Status::Fresh,
+        Status::Drifted,
+        Status::Tainted,
+    ];
+    shuffled.sort();
+    assert_eq!(shuffled, ascending);
+}
+
+#[test]
 fn failed_record_leaves_the_lockfile_untouched() {
     let fx = Fixture::new();
     fx.write("in.txt", "in");

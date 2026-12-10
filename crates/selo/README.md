@@ -17,6 +17,9 @@ Each output gets one of five statuses. When several apply, the first wins:
 | `tainted` | Otherwise fresh, but its metadata or an upstream output's is tainted. |
 | `fresh`   | The output and everything it was made from match the lockfile.        |
 
+`Status` implements `Ord` in this precedence, with `missing` the greatest, so
+the maximum of several statuses is the one that applies.
+
 ## Example
 
 ```rust,no_run
