@@ -17,6 +17,9 @@ Each output gets one of five statuses. When several apply, the first wins:
 | `tainted` | Otherwise fresh, but its metadata or an upstream output's is tainted. |
 | `fresh`   | The output and everything it was made from match the lockfile.        |
 
+`Status` implements `Ord` in this precedence, with `missing` the greatest, so
+the maximum of several statuses is the one that applies.
+
 ## Example
 
 ```rust,no_run
@@ -71,15 +74,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 All paths are relative to the store's root, use `/` separators, and may not be
 absolute, start with a Windows drive such as `C:`, or contain `..`.
-`RelPath` enforces this on every platform.
+`RelPath` enforces this on every platform, and its helpers (`join`,
+`strip_prefix`, `starts_with`, `parent`, `file_name`) only return valid paths.
+
+## API overview
+
+| Item                                  | Purpose                                                                    |
+|---------------------------------------|----------------------------------------------------------------------------|
+| `Store::record(Record)`               | Hash the record's files and replace the outputs' entries.                  |
+| `Store::validate(&Record)`            | Run `record`'s checks without reading the record's files.                  |
+| `Record::protect_sources()`           | Refuse to drop sources an output was recorded with.                        |
+| `Store::check(values)`                | Load the lockfile and classify every output.                               |
+| `Store::check_lockfile(lockfile, ..)` | Classify the outputs of a lockfile that is already loaded.                 |
+| `Store::remove(paths, prune)`         | Remove entries, and optionally those whose output is gone.                 |
+| `Store::load()`                       | Read and validate the lockfile.                                            |
+| `Lockfile::from_entries(map)`         | Build a lockfile from entries, such as ones imported from another format.  |
+| `Lockfile::check_record(&Record)`     | Check a record for cycles against a loaded lockfile, without any I/O.      |
+| `Store::save(&lockfile)`              | Write a lockfile atomically; `Store::render` returns the same text.        |
+
+Building or loading a `Lockfile` refuses cyclic sources, so every lockfile
+that `save` writes is acyclic.
 
 ## Lockfile format
 
 Format version 1. Entries are keyed by output path and written in path order,
 as are sources and values, so the file is deterministic and diffs well. Writes
 go to a temporary file in the same directory, which is then renamed over the
-lockfile. Loading rejects other versions, unknown keys, invalid paths or
-digests, a lockfile that tracks itself, and dependency cycles.
+lockfile. Loading rejects unknown keys, invalid paths or digests, a lockfile
+that tracks itself, and dependency cycles. A file without an integer
+`version`, with another version, or with top-level keys other than `version`
+and `outputs` is reported as `LockfileError::Format` rather than as
+corruption, so a tool can offer to migrate its older lockfiles.
 
 ```toml
 # Managed by my-tool; do not edit by hand.
@@ -128,5 +153,5 @@ owns the `meta` schema, including any version field of its own.
 - No execution: selo never runs commands. Run them yourself, then record.
 - No stat cache yet: every check hashes every recorded file.
 
-MSRV is Rust 1.88. Licensed under MIT. See the
+MSRV is Rust 1.85. Licensed under MIT. See the
 [repository](https://github.com/binado/selo) for the workspace.

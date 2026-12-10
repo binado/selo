@@ -30,13 +30,45 @@ pub type Values = BTreeMap<String, Digest>;
 
 /// A validated lockfile: entries keyed by output path whose sources form no
 /// cycle.
+///
+/// [`Store::load`](crate::Store::load) reads one, and
+/// [`from_entries`](Self::from_entries) builds one, for example to import
+/// records from another format. [`Store::save`](crate::Store::save) writes
+/// it in path order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lockfile<M> {
     entries: BTreeMap<RelPath, Entry<M>>,
 }
 
+/// An empty lockfile.
+impl<M> Default for Lockfile<M> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
 /// What was recorded for one output file.
+///
+/// Build one with [`Entry::new`], then set its sources and values.
+///
+/// ```
+/// use selo::{Algorithm, Entry, RelPath, Timestamp};
+///
+/// let mut entry = Entry::new(
+///     Algorithm::Sha256.digest("plot"),
+///     "2026-12-09T14:30:00Z".parse::<Timestamp>()?,
+///     (),
+/// );
+/// entry
+///     .sources
+///     .insert(RelPath::new("data.csv")?, Algorithm::Sha256.digest("1,2,3"));
+/// assert!(entry.values.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Entry<M> {
     /// The output file's digest when it was recorded.
     pub digest: Digest,
@@ -50,11 +82,52 @@ pub struct Entry<M> {
     pub meta: M,
 }
 
-impl<M> Lockfile<M> {
-    pub(crate) fn empty() -> Self {
+impl<M> Entry<M> {
+    /// An entry for an output with `digest`, recorded at `generated_at`,
+    /// without sources or values.
+    #[must_use]
+    pub fn new(digest: Digest, generated_at: Timestamp, meta: M) -> Self {
         Self {
-            entries: BTreeMap::new(),
+            digest,
+            generated_at,
+            sources: BTreeMap::new(),
+            values: Values::new(),
+            meta,
         }
+    }
+}
+
+impl<M> Lockfile<M> {
+    /// A lockfile with `entries`, keyed by output path.
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// use selo::{Algorithm, Entry, Lockfile, RelPath, Timestamp};
+    ///
+    /// let at: Timestamp = "2026-12-09T14:30:00Z".parse()?;
+    /// let digest = |text: &str| Algorithm::Sha256.digest(text);
+    /// let mut table = Entry::new(digest("table"), at, ());
+    /// table.sources.insert(RelPath::new("plot.pdf")?, digest("plot"));
+    /// let mut plot = Entry::new(digest("plot"), at, ());
+    /// plot.sources.insert(RelPath::new("table.csv")?, digest("table"));
+    ///
+    /// let entries = BTreeMap::from([
+    ///     (RelPath::new("table.csv")?, table),
+    ///     (RelPath::new("plot.pdf")?, plot),
+    /// ]);
+    /// let cycle = Lockfile::from_entries(entries).unwrap_err();
+    /// assert_eq!(cycle.cycle().len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CycleError`] if the entries' sources form a cycle.
+    pub fn from_entries(entries: BTreeMap<RelPath, Entry<M>>) -> Result<Self, CycleError> {
+        let lockfile = Self { entries };
+        lockfile.graph()?;
+        Ok(lockfile)
     }
 
     /// The entries keyed by output path, in path order.
@@ -85,7 +158,10 @@ impl<M> Lockfile<M> {
         &mut self.entries
     }
 
-    pub(crate) fn into_entries(self) -> BTreeMap<RelPath, Entry<M>> {
+    /// The entries keyed by output path. Pass them, changed, to
+    /// [`from_entries`](Self::from_entries) to build another lockfile.
+    #[must_use]
+    pub fn into_entries(self) -> BTreeMap<RelPath, Entry<M>> {
         self.entries
     }
 
@@ -120,8 +196,9 @@ pub enum LockfileError {
         #[source]
         source: io::Error,
     },
-    /// The file is not valid TOML or does not match the format, including
-    /// invalid paths and digests.
+    /// The file is a selo lockfile of the supported version, but it is not
+    /// valid TOML or its entries do not match the format, including invalid
+    /// paths and digests.
     #[error("invalid lockfile '{}'", .path.display())]
     Parse {
         /// The lockfile path.
@@ -130,16 +207,20 @@ pub enum LockfileError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// The file has a format version this crate does not read.
+    /// The file is TOML, but not a selo lockfile of format version
+    /// [`FORMAT_VERSION`]: another tool's file, an older layout, or a newer
+    /// selo format. Callers can offer a migration instead of reporting
+    /// corruption.
     #[error(
-        "lockfile '{}' has format version {found}; expected {FORMAT_VERSION}",
+        "'{}' is not a selo lockfile of format version {FORMAT_VERSION}",
         .path.display()
     )]
-    UnsupportedVersion {
+    Format {
         /// The lockfile path.
         path: PathBuf,
-        /// The version found in the file.
-        found: i64,
+        /// What does not match.
+        #[source]
+        problem: FormatProblem,
     },
     /// The lockfile lists itself as an output or a source.
     #[error("lockfile '{}' must not track itself", .path.display())]
@@ -179,6 +260,22 @@ pub enum LockfileError {
     },
 }
 
+/// Why a file is not a selo lockfile of the supported version.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum FormatProblem {
+    /// There is no integer `version` key.
+    #[error("missing integer 'version'")]
+    MissingVersion,
+    /// The format version is not [`FORMAT_VERSION`].
+    #[error("unsupported format version {0}")]
+    UnsupportedVersion(i64),
+    /// A top-level key other than `version` and `outputs`, such as the
+    /// `artifact` array of another tool's lockfile.
+    #[error("unknown top-level key '{0}'")]
+    UnknownKey(String),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, bound = "M: DeserializeOwned")]
 struct RawLockfile<M> {
@@ -216,16 +313,10 @@ impl<M: Meta> Lockfile<M> {
             source,
         };
         let document: DocumentMut = raw.parse().map_err(|error| parse_error(Box::new(error)))?;
-        let found = document
-            .get("version")
-            .and_then(Item::as_integer)
-            .ok_or_else(|| parse_error("missing integer 'version'".into()))?;
-        if found != i64::from(FORMAT_VERSION) {
-            return Err(LockfileError::UnsupportedVersion {
-                path: path.to_owned(),
-                found,
-            });
-        }
+        check_format(&document).map_err(|problem| LockfileError::Format {
+            path: path.to_owned(),
+            problem,
+        })?;
         let raw: RawLockfile<M> =
             toml_edit::de::from_document(document).map_err(|error| parse_error(Box::new(error)))?;
         let mut entries = BTreeMap::new();
@@ -249,12 +340,21 @@ impl<M: Meta> Lockfile<M> {
                 },
             );
         }
-        let parsed = Self { entries };
-        parsed.validate(path, lockfile)?;
+        let parsed = Self::from_entries(entries).map_err(|source| LockfileError::Cycle {
+            path: path.to_owned(),
+            source,
+        })?;
+        parsed.check_not_tracking(path, lockfile)?;
         Ok(parsed)
     }
 
-    pub(crate) fn validate(&self, path: &Path, lockfile: &RelPath) -> Result<(), LockfileError> {
+    /// Refuse a lockfile that lists `lockfile`, its own path, as an output or
+    /// a source.
+    pub(crate) fn check_not_tracking(
+        &self,
+        path: &Path,
+        lockfile: &RelPath,
+    ) -> Result<(), LockfileError> {
         let tracks_itself = self.entries.contains_key(lockfile)
             || self
                 .entries
@@ -265,10 +365,6 @@ impl<M: Meta> Lockfile<M> {
                 path: path.to_owned(),
             });
         }
-        self.graph().map_err(|source| LockfileError::Cycle {
-            path: path.to_owned(),
-            source,
-        })?;
         Ok(())
     }
 
@@ -312,6 +408,25 @@ impl<M: Meta> Lockfile<M> {
         }
         contents.push_str(&document.to_string());
         Ok(contents)
+    }
+}
+
+/// Check the top-level shape: the version first, so that a newer format
+/// with new keys reports its version.
+fn check_format(document: &DocumentMut) -> Result<(), FormatProblem> {
+    let version = document
+        .get("version")
+        .and_then(Item::as_integer)
+        .ok_or(FormatProblem::MissingVersion)?;
+    if version != i64::from(FORMAT_VERSION) {
+        return Err(FormatProblem::UnsupportedVersion(version));
+    }
+    match document
+        .iter()
+        .find(|(key, _)| !matches!(*key, "version" | "outputs"))
+    {
+        Some((key, _)) => Err(FormatProblem::UnknownKey(key.to_owned())),
+        None => Ok(()),
     }
 }
 

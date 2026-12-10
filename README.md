@@ -8,7 +8,7 @@ non-goals.
 
 ## Setup
 
-Install [Rust](https://rustup.rs/) 1.88 or newer and
+Install [Rust](https://rustup.rs/) 1.85 or newer and
 [mise](https://mise.jdx.dev/). When this directory is not already inside a git
 work tree, the template runs `git init -b main`. Commit the generated files,
 then install prek and register the hooks:

@@ -231,7 +231,8 @@ impl FromStr for Digest {
             return Err(invalid());
         }
         let mut bytes = [0_u8; 32];
-        for (byte, &[high, low]) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let (high, low) = (pair[0], pair[1]);
             *byte = (nibble(high).ok_or_else(invalid)? << 4) | nibble(low).ok_or_else(invalid)?;
         }
         Ok(Self { algorithm, bytes })

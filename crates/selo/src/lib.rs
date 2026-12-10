@@ -63,7 +63,9 @@ mod store;
 pub use check::{CheckError, Counts, EntryReport, Reason, Report, Status};
 pub use digest::{Algorithm, Digest, Hasher, ParseDigestError};
 pub use graph::CycleError;
-pub use lockfile::{Entry, FORMAT_VERSION, Lockfile, LockfileError, Values};
+/// The timestamp type of [`Entry::generated_at`], re-exported from `jiff`.
+pub use jiff::Timestamp;
+pub use lockfile::{Entry, FORMAT_VERSION, FormatProblem, Lockfile, LockfileError, Values};
 pub use path::{PathError, RelPath};
 pub use store::{Record, RecordError, RemoveError, Store};
 
@@ -114,3 +116,54 @@ impl<M: Meta> Meta for Option<M> {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+/// Callers must not match these enums exhaustively, so that variants can be
+/// added in a minor release:
+///
+/// ```compile_fail,E0004
+/// fn name(status: selo::Status) -> &'static str {
+///     match status {
+///         selo::Status::Fresh => "fresh",
+///         selo::Status::Tainted => "tainted",
+///         selo::Status::Stale => "stale",
+///         selo::Status::Drifted => "drifted",
+///         selo::Status::Missing => "missing",
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0004
+/// fn path(reason: &selo::Reason) -> Option<&selo::RelPath> {
+///     match reason {
+///         selo::Reason::SourceModified { path }
+///         | selo::Reason::SourceMissing { path }
+///         | selo::Reason::UpstreamStale { path }
+///         | selo::Reason::UpstreamDrifted { path }
+///         | selo::Reason::UpstreamTainted { path } => Some(path),
+///         selo::Reason::ValueChanged { .. } => None,
+///     }
+/// }
+/// ```
+///
+/// Nor build these structs with a literal, so that fields can be added:
+///
+/// ```compile_fail,E0639
+/// let record = selo::Record {
+///     outputs: Vec::new(),
+///     sources: Vec::new(),
+///     values: selo::Values::new(),
+///     meta: (),
+/// };
+/// ```
+///
+/// ```compile_fail,E0639
+/// let entry = selo::Entry {
+///     digest: selo::Algorithm::Sha256.digest("x"),
+///     generated_at: selo::Timestamp::UNIX_EPOCH,
+///     sources: Default::default(),
+///     values: selo::Values::new(),
+///     meta: (),
+/// };
+/// ```
+#[cfg(doctest)]
+struct NonExhaustiveDoctests;

@@ -6,8 +6,8 @@ use std::{
 };
 
 use selo::{
-    Algorithm, CheckError, Digest, LockfileError, Meta, Reason, Record, RecordError, RelPath,
-    RemoveError, Report, Status, Store, Values,
+    Algorithm, CheckError, Digest, Entry, FormatProblem, Lockfile, LockfileError, Meta, Reason,
+    Record, RecordError, RelPath, RemoveError, Report, Status, Store, Timestamp, Values,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -212,9 +212,6 @@ fn rejects_invalid_lockfiles() {
         )
     };
     let cases = [
-        ("version = 2\n".to_owned(), "UnsupportedVersion"),
-        (String::new(), "Parse"),
-        ("version = \"1\"\n".to_owned(), "Parse"),
         ("version = 1\n[outputs\n".to_owned(), "Parse"),
         (entry("selo.lock", ""), "TracksItself"),
         (
@@ -236,20 +233,82 @@ fn rejects_invalid_lockfiles() {
             "Parse",
         ),
         (entry("a.pdf", "unknown = 1\n"), "Parse"),
-        (format!("{}\nextra = 1\n", "version = 1"), "Parse"),
+        ("version = 1\noutputs = 3\n".to_owned(), "Parse"),
     ];
     for (bad, kind) in cases {
         fs::write(fx.lockfile_path(), &bad).unwrap();
         let error = store.load().unwrap_err();
         let matches = match kind {
-            "UnsupportedVersion" => {
-                matches!(error, LockfileError::UnsupportedVersion { found: 2, .. })
-            }
             "TracksItself" => matches!(error, LockfileError::TracksItself { .. }),
             _ => matches!(error, LockfileError::Parse { .. }),
         };
         assert!(matches, "expected {kind} for:\n{bad}\ngot {error:?}");
     }
+}
+
+#[test]
+fn tells_other_formats_from_corruption() {
+    let fx = Fixture::new();
+    let store = fx.store::<()>();
+    let format_problem = |contents: &str| {
+        fs::write(fx.lockfile_path(), contents).unwrap();
+        match store.load().unwrap_err() {
+            LockfileError::Format { path, problem } => {
+                assert_eq!(path, fx.lockfile_path());
+                problem
+            }
+            error => panic!("expected a format error for:\n{contents}\ngot {error:?}"),
+        }
+    };
+
+    // texv 0.4 wrote `version = 1` with an `[[artifact]]` array.
+    let legacy = include_str!("fixtures/texv-legacy.lock");
+    assert_eq!(
+        format_problem(legacy),
+        FormatProblem::UnknownKey("artifact".into())
+    );
+    assert_eq!(format_problem(""), FormatProblem::MissingVersion);
+    assert_eq!(
+        format_problem("version = \"1\"\n"),
+        FormatProblem::MissingVersion
+    );
+    assert_eq!(
+        format_problem("[package]\nname = \"x\"\n"),
+        FormatProblem::MissingVersion
+    );
+    assert_eq!(
+        format_problem("version = 2\n"),
+        FormatProblem::UnsupportedVersion(2)
+    );
+    // The version is checked first, so a newer format reports it.
+    assert_eq!(
+        format_problem("version = 2\n[[artifact]]\npath = \"a\"\n"),
+        FormatProblem::UnsupportedVersion(2)
+    );
+    assert_eq!(
+        format_problem("version = 1\nextra = 1\n"),
+        FormatProblem::UnknownKey("extra".into())
+    );
+
+    fs::write(fx.lockfile_path(), legacy).unwrap();
+    let message = store.load().unwrap_err().to_string();
+    assert!(
+        message.ends_with("selo.lock' is not a selo lockfile of format version 1"),
+        "{message}"
+    );
+    assert!(matches!(
+        store.check(|_| None),
+        Err(CheckError::Lockfile(LockfileError::Format { .. }))
+    ));
+    fx.write("out.txt", "out");
+    let error = store
+        .record(Record::new(()).output(rel("out.txt")))
+        .unwrap_err();
+    assert!(
+        matches!(error, RecordError::Lockfile(LockfileError::Format { .. })),
+        "{error:?}"
+    );
+    assert_eq!(fx.lockfile_text(), legacy);
 }
 
 #[test]
@@ -371,6 +430,181 @@ fn rejects_cycles_on_load_and_on_record() {
         .record(Record::new(()).output(rel("a.csv")).source(rel("a.csv")))
         .unwrap_err();
     assert!(matches!(error, RecordError::Cycle(_)), "{error:?}");
+}
+
+#[test]
+fn validate_checks_a_prospective_record_without_files() {
+    let fx = Fixture::new();
+    let store = fx.store::<()>();
+    let prospective = |output: &str, sources: &[&str]| {
+        let mut record = Record::new(()).output(rel(output));
+        record.sources = sources.iter().map(|path| rel(path)).collect();
+        record
+    };
+
+    // Without a lockfile, only the record itself can be wrong.
+    store.validate(&prospective("a.csv", &["b.csv"])).unwrap();
+    assert!(matches!(
+        store.validate(&prospective("a.csv", &["a.csv"])),
+        Err(RecordError::Cycle(_))
+    ));
+    assert!(matches!(
+        store.validate(&Record::new(())),
+        Err(RecordError::NoOutputs)
+    ));
+    assert!(matches!(
+        store.validate(&prospective("a.csv", &["selo.lock"])),
+        Err(RecordError::TracksLockfile(_))
+    ));
+    assert!(!fx.lockfile_path().exists());
+
+    fx.write("a.csv", "a");
+    fx.write("b.csv", "b");
+    fx.write("c.csv", "c");
+    record(&store, (), &["a.csv"], &["b.csv"]);
+    record(&store, (), &["b.csv"], &["c.csv"]);
+    let before = fx.lockfile_text();
+
+    // `missing.csv` does not exist; a cycle through it is still found.
+    let error = store
+        .validate(&prospective("c.csv", &["missing.csv", "a.csv"]))
+        .unwrap_err();
+    let RecordError::Cycle(cycle) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        cycle.to_string(),
+        "dependency cycle: c.csv -> b.csv -> a.csv -> c.csv"
+    );
+    store
+        .validate(&prospective("new.pdf", &["a.csv", "missing.csv"]))
+        .unwrap();
+    // Re-recording `b.csv` without sources replaces the edge that would
+    // close the cycle.
+    store.validate(&prospective("b.csv", &[])).unwrap();
+
+    let lockfile = store.load().unwrap().unwrap();
+    assert!(matches!(
+        lockfile.check_record(&prospective("c.csv", &["a.csv"])),
+        Err(RecordError::Cycle(_))
+    ));
+    lockfile
+        .check_record(&prospective("selo.lock", &[]))
+        .unwrap();
+    assert_eq!(fx.lockfile_text(), before);
+
+    // The metadata is not used, so a store with real metadata can check a
+    // record whose metadata is not known yet.
+    let typed = fx.store::<Option<BuildMeta>>();
+    assert!(matches!(
+        typed.validate(&prospective("c.csv", &["a.csv"])),
+        Err(RecordError::Cycle(_))
+    ));
+
+    fs::write(
+        fx.lockfile_path(),
+        include_str!("fixtures/texv-legacy.lock"),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.validate(&prospective("new.pdf", &[])),
+        Err(RecordError::Lockfile(LockfileError::Format { .. }))
+    ));
+}
+
+#[test]
+fn protect_sources_refuses_to_drop_recorded_sources() {
+    let fx = Fixture::new();
+    for name in ["x.csv", "y.csv", "z.csv", "out.txt", "other.txt"] {
+        fx.write(name, name);
+    }
+    let store = fx.store::<()>();
+    record(&store, (), &["out.txt"], &["x.csv", "y.csv"]);
+    let before = fx.lockfile_text();
+    let protected = |outputs: &[&str], sources: &[&str]| {
+        let mut record = Record::new(()).protect_sources();
+        record.outputs = outputs.iter().map(|path| rel(path)).collect();
+        record.sources = sources.iter().map(|path| rel(path)).collect();
+        record
+    };
+    let dropped = |error: RecordError| match error {
+        RecordError::DropsSources { output, dropped } => (output, dropped),
+        error => panic!("{error:?}"),
+    };
+
+    let error = store
+        .record(protected(&["other.txt", "out.txt"], &[]))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "recording 'out.txt' would drop 2 of its recorded sources"
+    );
+    assert_eq!(
+        dropped(error),
+        (rel("out.txt"), vec![rel("x.csv"), rel("y.csv")])
+    );
+    let error = store
+        .record(protected(&["out.txt"], &["x.csv", "z.csv"]))
+        .unwrap_err();
+    assert_eq!(dropped(error), (rel("out.txt"), vec![rel("y.csv")]));
+    assert_eq!(fx.lockfile_text(), before);
+
+    // The same check applies before the outputs exist.
+    let error = store
+        .validate(&protected(&["out.txt"], &["missing.csv"]))
+        .unwrap_err();
+    assert_eq!(
+        dropped(error),
+        (rel("out.txt"), vec![rel("x.csv"), rel("y.csv")])
+    );
+
+    // New outputs and supersets of the recorded sources are fine.
+    store.record(protected(&["other.txt"], &[])).unwrap();
+    store
+        .record(protected(&["out.txt"], &["x.csv", "y.csv", "z.csv"]))
+        .unwrap();
+    let sources = |store: &Store<()>| -> Vec<String> {
+        let lockfile = store.load().unwrap().unwrap();
+        let entry = lockfile.get("out.txt").unwrap();
+        entry.sources.keys().map(ToString::to_string).collect()
+    };
+    assert_eq!(sources(&store), ["x.csv", "y.csv", "z.csv"]);
+
+    // Without the option, an entry is replaced whole.
+    record(&store, (), &["out.txt"], &[]);
+    assert_eq!(sources(&store), Vec::<String>::new());
+}
+
+#[test]
+fn check_lockfile_reuses_a_loaded_lockfile() {
+    let fx = Fixture::new();
+    fx.write("in.txt", "in");
+    fx.write("out.txt", "out");
+    let store = fx.store::<()>();
+    record(&store, (), &["out.txt"], &["in.txt"]);
+    fx.write("in.txt", "in-2");
+
+    let lockfile = store.load().unwrap().unwrap();
+    // The lockfile on disk is not read again.
+    fs::remove_file(fx.lockfile_path()).unwrap();
+    let report = store.check_lockfile(lockfile.clone(), |_| None).unwrap();
+    assert_eq!(status(&report, "out.txt"), Status::Stale);
+    assert_eq!(
+        &report.get("out.txt").unwrap().recorded,
+        lockfile.get("out.txt").unwrap()
+    );
+
+    // A lockfile built in memory may not track the store's own lockfile.
+    let mut entries = lockfile.into_entries();
+    entries.insert(
+        rel("selo.lock"),
+        Entry::new(sha("lock"), Timestamp::UNIX_EPOCH, ()),
+    );
+    let tracking = Lockfile::from_entries(entries).unwrap();
+    assert!(matches!(
+        store.check_lockfile(tracking, |_| None),
+        Err(CheckError::Lockfile(LockfileError::TracksItself { .. }))
+    ));
 }
 
 #[test]
@@ -627,6 +861,27 @@ fn status_precedence_is_missing_drifted_stale_tainted_fresh() {
 }
 
 #[test]
+fn status_order_is_precedence() {
+    let ascending = [
+        Status::Fresh,
+        Status::Tainted,
+        Status::Stale,
+        Status::Drifted,
+        Status::Missing,
+    ];
+    assert!(ascending.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut shuffled = [
+        Status::Stale,
+        Status::Missing,
+        Status::Fresh,
+        Status::Drifted,
+        Status::Tainted,
+    ];
+    shuffled.sort();
+    assert_eq!(shuffled, ascending);
+}
+
+#[test]
 fn failed_record_leaves_the_lockfile_untouched() {
     let fx = Fixture::new();
     fx.write("in.txt", "in");
@@ -710,6 +965,130 @@ fn remove_and_prune() {
         .map(ToString::to_string)
         .collect();
     assert_eq!(left, ["a.txt"]);
+}
+
+/// Entries shaped like texv's migration from its legacy format: recorded
+/// digests and times are kept, not recomputed.
+fn imported_entries() -> BTreeMap<RelPath, Entry<BuildMeta>> {
+    let at = |time: &str| time.parse::<Timestamp>().unwrap();
+    let mut a_meta = BuildMeta::clean();
+    a_meta.command = Some("python plot.py".into());
+    let mut a = Entry::new(sha("fig"), at("2026-12-09T14:30:00Z"), a_meta);
+    a.sources = BTreeMap::from([
+        (rel("scripts/plot.py"), sha("print(1)")),
+        (rel("paper/figures/b.pdf"), sha("fig")),
+    ]);
+    let mut b_meta = BuildMeta::dirty();
+    b_meta.note = Some("draft".into());
+    let b = Entry::new(sha("fig"), at("2026-12-09T14:31:00Z"), b_meta);
+    BTreeMap::from([
+        (rel("paper/figures/b.pdf"), b),
+        (rel("paper/figures/a.pdf"), a),
+    ])
+}
+
+#[test]
+fn saves_a_lockfile_built_from_entries() {
+    let fx = Fixture::new();
+    let store = fx
+        .store::<BuildMeta>()
+        .with_header("Managed by texv; do not edit by hand.");
+    let lockfile = Lockfile::from_entries(imported_entries()).unwrap();
+    store.save(&lockfile).unwrap();
+
+    let rev = "a".repeat(40);
+    let expected = format!(
+        "\
+# Managed by texv; do not edit by hand.
+version = 1
+
+[outputs.\"paper/figures/a.pdf\"]
+digest = \"{fig}\"
+generated_at = \"2026-12-09T14:30:00Z\"
+
+[outputs.\"paper/figures/a.pdf\".sources]
+\"paper/figures/b.pdf\" = \"{fig}\"
+\"scripts/plot.py\" = \"{script}\"
+
+[outputs.\"paper/figures/a.pdf\".meta]
+git_rev = \"{rev}\"
+dirty = false
+command = \"python plot.py\"
+
+[outputs.\"paper/figures/b.pdf\"]
+digest = \"{fig}\"
+generated_at = \"2026-12-09T14:31:00Z\"
+
+[outputs.\"paper/figures/b.pdf\".meta]
+git_rev = \"{rev}\"
+dirty = true
+note = \"draft\"
+",
+        fig = sha("fig"),
+        script = sha("print(1)"),
+    );
+    assert_eq!(fx.lockfile_text(), expected);
+    assert_eq!(store.render(&lockfile).unwrap(), expected);
+    assert_eq!(store.load().unwrap(), Some(lockfile.clone()));
+
+    fx.write("scripts/plot.py", "print(1)");
+    fx.write("paper/figures/a.pdf", "fig");
+    fx.write("paper/figures/b.pdf", "fig");
+    let report = check(&store);
+    assert_eq!(report.counts.tainted, 2);
+    assert_eq!(
+        reasons(&report, "paper/figures/a.pdf"),
+        [Reason::UpstreamTainted {
+            path: rel("paper/figures/b.pdf")
+        }]
+    );
+
+    // Entries round-trip through `into_entries`, and an empty lockfile
+    // writes only the version.
+    let mut entries = lockfile.into_entries();
+    entries.remove("paper/figures/a.pdf");
+    store
+        .save(&Lockfile::from_entries(entries).unwrap())
+        .unwrap();
+    assert_eq!(store.load().unwrap().unwrap().len(), 1);
+    store.save(&Lockfile::default()).unwrap();
+    assert!(fx.lockfile_text().ends_with("version = 1\n"));
+}
+
+#[test]
+fn refuses_to_build_or_save_invalid_lockfiles() {
+    let fx = Fixture::new();
+    let store = fx.store::<BuildMeta>();
+
+    let mut cyclic = imported_entries();
+    cyclic
+        .get_mut("paper/figures/b.pdf")
+        .unwrap()
+        .sources
+        .insert(rel("paper/figures/a.pdf"), sha("fig"));
+    let cycle = Lockfile::from_entries(cyclic).unwrap_err();
+    let paths: Vec<&str> = cycle.cycle().iter().map(RelPath::as_str).collect();
+    assert!(
+        matches!(paths.as_slice(), [first, _, last] if first == last),
+        "{paths:?}"
+    );
+
+    let mut tracking = imported_entries();
+    tracking
+        .get_mut("paper/figures/b.pdf")
+        .unwrap()
+        .sources
+        .insert(rel("selo.lock"), sha("lock"));
+    let tracking = Lockfile::from_entries(tracking).unwrap();
+    assert!(matches!(
+        store.save(&tracking),
+        Err(LockfileError::TracksItself { .. })
+    ));
+    assert!(matches!(
+        store.render(&tracking),
+        Err(LockfileError::TracksItself { .. })
+    ));
+    assert!(!fx.lockfile_path().exists());
 }
 
 #[test]
