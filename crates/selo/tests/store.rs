@@ -526,6 +526,35 @@ fn unit_meta_writes_no_meta_table() {
 }
 
 #[test]
+fn nested_unit_meta_fails_to_record_and_keeps_the_lockfile() {
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Marked {
+        #[serde(default)]
+        marker: (),
+    }
+    impl Meta for Marked {}
+
+    let fx = Fixture::new();
+    fx.write("out.txt", "out");
+    fx.write("other.txt", "other");
+    record(&fx.store::<()>(), (), &["out.txt"], &[]);
+    let before = fx.lockfile_text();
+
+    let error = fx
+        .store::<Marked>()
+        .record(Record::new(Marked { marker: () }).output(rel("other.txt")))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RecordError::Lockfile(LockfileError::SerializeMeta { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fx.lockfile_text(), before);
+}
+
+#[test]
 fn value_changes_make_an_entry_stale() {
     let fx = Fixture::new();
     fx.write("out.txt", "out");

@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -9,11 +10,12 @@ use std::{
 
 use jiff::Timestamp;
 use serde::{
-    Deserialize, Serialize,
+    Deserialize, Serialize, Serializer,
     de::{
         DeserializeOwned,
         value::{self, MapDeserializer, UnitDeserializer},
     },
+    ser::Impossible,
 };
 use thiserror::Error;
 use toml_edit::{DocumentMut, Item, Table};
@@ -335,11 +337,101 @@ fn meta_table<M: Serialize>(output: &RelPath, meta: &M) -> Result<Option<Table>,
         Ok(_) => Err(serialize_error(
             "metadata must serialize as a table, a unit or None".into(),
         )),
-        Err(
-            toml_edit::ser::Error::UnsupportedNone
-            | toml_edit::ser::Error::UnsupportedType(Some("unit")),
-        ) => Ok(None),
+        Err(_) if meta.serialize(AbsentProbe).is_ok() => Ok(None),
         Err(error) => Err(serialize_error(Box::new(error))),
+    }
+}
+
+/// Succeeds only for a value that is itself a unit or `None`, so that a unit
+/// nested inside a table is not mistaken for absent metadata.
+struct AbsentProbe;
+
+#[derive(Debug, Error)]
+#[error("not a unit or None")]
+struct NotAbsent;
+
+impl serde::ser::Error for NotAbsent {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        Self
+    }
+}
+
+macro_rules! present {
+    ($($method:ident($($arg:ty),*) -> $ret:ty;)*) => {
+        $(fn $method(self, $(_: $arg),*) -> Result<$ret, NotAbsent> {
+            Err(NotAbsent)
+        })*
+    };
+}
+
+impl Serializer for AbsentProbe {
+    type Ok = ();
+    type Error = NotAbsent;
+    type SerializeSeq = Impossible<(), NotAbsent>;
+    type SerializeTuple = Impossible<(), NotAbsent>;
+    type SerializeTupleStruct = Impossible<(), NotAbsent>;
+    type SerializeTupleVariant = Impossible<(), NotAbsent>;
+    type SerializeMap = Impossible<(), NotAbsent>;
+    type SerializeStruct = Impossible<(), NotAbsent>;
+    type SerializeStructVariant = Impossible<(), NotAbsent>;
+
+    fn serialize_none(self) -> Result<(), NotAbsent> {
+        Ok(())
+    }
+
+    fn serialize_unit(self) -> Result<(), NotAbsent> {
+        Ok(())
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), NotAbsent> {
+        Ok(())
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), NotAbsent> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), NotAbsent> {
+        value.serialize(self)
+    }
+
+    present! {
+        serialize_bool(bool) -> ();
+        serialize_i8(i8) -> ();
+        serialize_i16(i16) -> ();
+        serialize_i32(i32) -> ();
+        serialize_i64(i64) -> ();
+        serialize_u8(u8) -> ();
+        serialize_u16(u16) -> ();
+        serialize_u32(u32) -> ();
+        serialize_u64(u64) -> ();
+        serialize_f32(f32) -> ();
+        serialize_f64(f64) -> ();
+        serialize_char(char) -> ();
+        serialize_str(&str) -> ();
+        serialize_bytes(&[u8]) -> ();
+        serialize_unit_variant(&'static str, u32, &'static str) -> ();
+        serialize_seq(Option<usize>) -> Self::SerializeSeq;
+        serialize_tuple(usize) -> Self::SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) -> Self::SerializeMap;
+        serialize_struct(&'static str, usize) -> Self::SerializeStruct;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), NotAbsent> {
+        Err(NotAbsent)
     }
 }
 
