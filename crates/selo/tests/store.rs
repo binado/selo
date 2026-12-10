@@ -6,8 +6,8 @@ use std::{
 };
 
 use selo::{
-    Algorithm, CheckError, Digest, FormatProblem, LockfileError, Meta, Reason, Record, RecordError,
-    RelPath, RemoveError, Report, Status, Store, Values,
+    Algorithm, CheckError, Digest, Entry, FormatProblem, Lockfile, LockfileError, Meta, Reason,
+    Record, RecordError, RelPath, RemoveError, Report, Status, Store, Timestamp, Values,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -790,6 +790,130 @@ fn remove_and_prune() {
         .map(ToString::to_string)
         .collect();
     assert_eq!(left, ["a.txt"]);
+}
+
+/// Entries shaped like texv's migration from its legacy format: recorded
+/// digests and times are kept, not recomputed.
+fn imported_entries() -> BTreeMap<RelPath, Entry<BuildMeta>> {
+    let at = |time: &str| time.parse::<Timestamp>().unwrap();
+    let mut a_meta = BuildMeta::clean();
+    a_meta.command = Some("python plot.py".into());
+    let mut a = Entry::new(sha("fig"), at("2026-12-09T14:30:00Z"), a_meta);
+    a.sources = BTreeMap::from([
+        (rel("scripts/plot.py"), sha("print(1)")),
+        (rel("paper/figures/b.pdf"), sha("fig")),
+    ]);
+    let mut b_meta = BuildMeta::dirty();
+    b_meta.note = Some("draft".into());
+    let b = Entry::new(sha("fig"), at("2026-12-09T14:31:00Z"), b_meta);
+    BTreeMap::from([
+        (rel("paper/figures/b.pdf"), b),
+        (rel("paper/figures/a.pdf"), a),
+    ])
+}
+
+#[test]
+fn saves_a_lockfile_built_from_entries() {
+    let fx = Fixture::new();
+    let store = fx
+        .store::<BuildMeta>()
+        .with_header("Managed by texv; do not edit by hand.");
+    let lockfile = Lockfile::from_entries(imported_entries()).unwrap();
+    store.save(&lockfile).unwrap();
+
+    let rev = "a".repeat(40);
+    let expected = format!(
+        "\
+# Managed by texv; do not edit by hand.
+version = 1
+
+[outputs.\"paper/figures/a.pdf\"]
+digest = \"{fig}\"
+generated_at = \"2026-12-09T14:30:00Z\"
+
+[outputs.\"paper/figures/a.pdf\".sources]
+\"paper/figures/b.pdf\" = \"{fig}\"
+\"scripts/plot.py\" = \"{script}\"
+
+[outputs.\"paper/figures/a.pdf\".meta]
+git_rev = \"{rev}\"
+dirty = false
+command = \"python plot.py\"
+
+[outputs.\"paper/figures/b.pdf\"]
+digest = \"{fig}\"
+generated_at = \"2026-12-09T14:31:00Z\"
+
+[outputs.\"paper/figures/b.pdf\".meta]
+git_rev = \"{rev}\"
+dirty = true
+note = \"draft\"
+",
+        fig = sha("fig"),
+        script = sha("print(1)"),
+    );
+    assert_eq!(fx.lockfile_text(), expected);
+    assert_eq!(store.render(&lockfile).unwrap(), expected);
+    assert_eq!(store.load().unwrap(), Some(lockfile.clone()));
+
+    fx.write("scripts/plot.py", "print(1)");
+    fx.write("paper/figures/a.pdf", "fig");
+    fx.write("paper/figures/b.pdf", "fig");
+    let report = check(&store);
+    assert_eq!(report.counts.tainted, 2);
+    assert_eq!(
+        reasons(&report, "paper/figures/a.pdf"),
+        [Reason::UpstreamTainted {
+            path: rel("paper/figures/b.pdf")
+        }]
+    );
+
+    // Entries round-trip through `into_entries`, and an empty lockfile
+    // writes only the version.
+    let mut entries = lockfile.into_entries();
+    entries.remove("paper/figures/a.pdf");
+    store
+        .save(&Lockfile::from_entries(entries).unwrap())
+        .unwrap();
+    assert_eq!(store.load().unwrap().unwrap().len(), 1);
+    store.save(&Lockfile::default()).unwrap();
+    assert!(fx.lockfile_text().ends_with("version = 1\n"));
+}
+
+#[test]
+fn refuses_to_build_or_save_invalid_lockfiles() {
+    let fx = Fixture::new();
+    let store = fx.store::<BuildMeta>();
+
+    let mut cyclic = imported_entries();
+    cyclic
+        .get_mut("paper/figures/b.pdf")
+        .unwrap()
+        .sources
+        .insert(rel("paper/figures/a.pdf"), sha("fig"));
+    let cycle = Lockfile::from_entries(cyclic).unwrap_err();
+    let paths: Vec<&str> = cycle.cycle().iter().map(RelPath::as_str).collect();
+    assert!(
+        matches!(paths.as_slice(), [first, _, last] if first == last),
+        "{paths:?}"
+    );
+
+    let mut tracking = imported_entries();
+    tracking
+        .get_mut("paper/figures/b.pdf")
+        .unwrap()
+        .sources
+        .insert(rel("selo.lock"), sha("lock"));
+    let tracking = Lockfile::from_entries(tracking).unwrap();
+    assert!(matches!(
+        store.save(&tracking),
+        Err(LockfileError::TracksItself { .. })
+    ));
+    assert!(matches!(
+        store.render(&tracking),
+        Err(LockfileError::TracksItself { .. })
+    ));
+    assert!(!fx.lockfile_path().exists());
 }
 
 #[test]

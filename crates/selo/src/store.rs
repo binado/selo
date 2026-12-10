@@ -212,10 +212,55 @@ impl<M: Meta> Store<M> {
         Lockfile::parse(&raw, &path, &self.lockfile).map(Some)
     }
 
-    fn save(&self, lockfile: &Lockfile<M>) -> Result<(), LockfileError> {
+    /// The lockfile contents that [`save`](Self::save) would write: the
+    /// header, then the entries in path order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LockfileError`] if `lockfile` tracks this store's
+    /// lockfile or an entry's metadata does not serialize as a table.
+    pub fn render(&self, lockfile: &Lockfile<M>) -> Result<String, LockfileError> {
+        lockfile.check_not_tracking(&self.lockfile_path(), &self.lockfile)?;
+        lockfile.to_toml(self.header.as_deref())
+    }
+
+    /// Write `lockfile`, replacing the lockfile on disk. The write goes to a
+    /// temporary file that is then renamed over the lockfile, so readers see
+    /// the old or the new contents and a failed save changes nothing.
+    ///
+    /// Together with [`Lockfile::from_entries`], this imports entries
+    /// whose digests and times were recorded elsewhere:
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// use selo::{Algorithm, Entry, Lockfile, RelPath, Status, Store};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// std::fs::write(dir.path().join("sum.txt"), "6")?;
+    ///
+    /// let entry = Entry::new(
+    ///     Algorithm::Sha256.digest("6"),
+    ///     "2026-12-09T14:30:00Z".parse()?,
+    ///     (),
+    /// );
+    /// let lockfile = Lockfile::from_entries(BTreeMap::from([(RelPath::new("sum.txt")?, entry)]))?;
+    /// let store: Store = Store::new(dir.path(), RelPath::new("selo.lock")?);
+    /// store.save(&lockfile)?;
+    /// assert_eq!(store.load()?, Some(lockfile));
+    /// assert!(store.check(|_| None)?.unwrap().is_fresh());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LockfileError`] if [`render`](Self::render) fails or the
+    /// file cannot be written.
+    pub fn save(&self, lockfile: &Lockfile<M>) -> Result<(), LockfileError> {
+        let contents = self.render(lockfile)?;
         let path = self.lockfile_path();
-        lockfile.validate(&path, &self.lockfile)?;
-        let contents = lockfile.to_toml(self.header.as_deref())?;
         write_atomic(&path, contents.as_bytes())
             .map_err(|source| LockfileError::Write { path, source })
     }
@@ -243,7 +288,7 @@ impl<M: Meta> Store<M> {
             return Err(RecordError::TracksLockfile(self.lockfile.clone()));
         }
 
-        let mut lockfile = self.load()?.unwrap_or_else(Lockfile::empty);
+        let mut lockfile = self.load()?.unwrap_or_default();
         let kept = lockfile
             .entries()
             .iter()

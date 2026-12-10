@@ -30,9 +30,23 @@ pub type Values = BTreeMap<String, Digest>;
 
 /// A validated lockfile: entries keyed by output path whose sources form no
 /// cycle.
+///
+/// [`Store::load`](crate::Store::load) reads one, and
+/// [`from_entries`](Self::from_entries) builds one, for example to import
+/// records from another format. [`Store::save`](crate::Store::save) writes
+/// it in path order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lockfile<M> {
     entries: BTreeMap<RelPath, Entry<M>>,
+}
+
+/// An empty lockfile.
+impl<M> Default for Lockfile<M> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 /// What was recorded for one output file.
@@ -84,10 +98,36 @@ impl<M> Entry<M> {
 }
 
 impl<M> Lockfile<M> {
-    pub(crate) fn empty() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
+    /// A lockfile with `entries`, keyed by output path.
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// use selo::{Algorithm, Entry, Lockfile, RelPath, Timestamp};
+    ///
+    /// let at: Timestamp = "2026-12-09T14:30:00Z".parse()?;
+    /// let digest = |text: &str| Algorithm::Sha256.digest(text);
+    /// let mut table = Entry::new(digest("table"), at, ());
+    /// table.sources.insert(RelPath::new("plot.pdf")?, digest("plot"));
+    /// let mut plot = Entry::new(digest("plot"), at, ());
+    /// plot.sources.insert(RelPath::new("table.csv")?, digest("table"));
+    ///
+    /// let entries = BTreeMap::from([
+    ///     (RelPath::new("table.csv")?, table),
+    ///     (RelPath::new("plot.pdf")?, plot),
+    /// ]);
+    /// let cycle = Lockfile::from_entries(entries).unwrap_err();
+    /// assert_eq!(cycle.cycle().len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CycleError`] if the entries' sources form a cycle.
+    pub fn from_entries(entries: BTreeMap<RelPath, Entry<M>>) -> Result<Self, CycleError> {
+        let lockfile = Self { entries };
+        lockfile.graph()?;
+        Ok(lockfile)
     }
 
     /// The entries keyed by output path, in path order.
@@ -118,7 +158,10 @@ impl<M> Lockfile<M> {
         &mut self.entries
     }
 
-    pub(crate) fn into_entries(self) -> BTreeMap<RelPath, Entry<M>> {
+    /// The entries keyed by output path. Pass them, changed, to
+    /// [`from_entries`](Self::from_entries) to build another lockfile.
+    #[must_use]
+    pub fn into_entries(self) -> BTreeMap<RelPath, Entry<M>> {
         self.entries
     }
 
@@ -297,12 +340,21 @@ impl<M: Meta> Lockfile<M> {
                 },
             );
         }
-        let parsed = Self { entries };
-        parsed.validate(path, lockfile)?;
+        let parsed = Self::from_entries(entries).map_err(|source| LockfileError::Cycle {
+            path: path.to_owned(),
+            source,
+        })?;
+        parsed.check_not_tracking(path, lockfile)?;
         Ok(parsed)
     }
 
-    pub(crate) fn validate(&self, path: &Path, lockfile: &RelPath) -> Result<(), LockfileError> {
+    /// Refuse a lockfile that lists `lockfile`, its own path, as an output or
+    /// a source.
+    pub(crate) fn check_not_tracking(
+        &self,
+        path: &Path,
+        lockfile: &RelPath,
+    ) -> Result<(), LockfileError> {
         let tracks_itself = self.entries.contains_key(lockfile)
             || self
                 .entries
@@ -313,10 +365,6 @@ impl<M: Meta> Lockfile<M> {
                 path: path.to_owned(),
             });
         }
-        self.graph().map_err(|source| LockfileError::Cycle {
-            path: path.to_owned(),
-            source,
-        })?;
         Ok(())
     }
 
