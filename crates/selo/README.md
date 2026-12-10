@@ -82,8 +82,11 @@ absolute, start with a Windows drive such as `C:`, or contain `..`.
 Format version 1. Entries are keyed by output path and written in path order,
 as are sources and values, so the file is deterministic and diffs well. Writes
 go to a temporary file in the same directory, which is then renamed over the
-lockfile. Loading rejects other versions, unknown keys, invalid paths or
-digests, a lockfile that tracks itself, and dependency cycles.
+lockfile. Loading rejects unknown keys, invalid paths or digests, a lockfile
+that tracks itself, and dependency cycles. A file without an integer
+`version`, with another version, or with top-level keys other than `version`
+and `outputs` is reported as `LockfileError::Format` rather than as
+corruption, so a tool can offer to migrate its older lockfiles.
 
 ```toml
 # Managed by my-tool; do not edit by hand.

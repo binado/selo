@@ -198,9 +198,10 @@ impl<M: Meta> Store<M> {
     ///
     /// # Errors
     ///
-    /// Returns a [`LockfileError`] if the file cannot be read, has another
-    /// format version, does not match the format, tracks itself, or has
-    /// cyclic dependencies.
+    /// Returns a [`LockfileError`] if the file cannot be read, is not a
+    /// selo lockfile of the supported version
+    /// ([`LockfileError::Format`]), does not match the format, tracks
+    /// itself, or has cyclic dependencies.
     pub fn load(&self) -> Result<Option<Lockfile<M>>, LockfileError> {
         let path = self.lockfile_path();
         let raw = match fs::read_to_string(&path) {

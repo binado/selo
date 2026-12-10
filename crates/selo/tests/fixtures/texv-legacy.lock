@@ -1,0 +1,26 @@
+# Managed by texv; do not edit by hand.
+version = 1
+
+[[artifact]]
+path = "figures/b.pdf"
+sha256 = "8c39c63488260c318aea4cb09df75d79e27f13c6997489d4aee818cbb88a7d23"
+git_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+dirty = true
+generated_at = "2026-12-09T14:31:00Z"
+note = "draft"
+
+[[artifact]]
+path = "figures/a.pdf"
+sha256 = "8c39c63488260c318aea4cb09df75d79e27f13c6997489d4aee818cbb88a7d23"
+git_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+dirty = false
+generated_at = "2026-12-09T14:30:00Z"
+command = "python plot.py"
+
+[[artifact.sources]]
+path = "scripts/plot.py"
+sha256 = "d287bb7f9d15abdc5b6e98536263815744b6ef21c8f3c839fc434ca70d8efe99"
+
+[[artifact.sources]]
+path = "paper/figures/b.pdf"
+sha256 = "8c39c63488260c318aea4cb09df75d79e27f13c6997489d4aee818cbb88a7d23"

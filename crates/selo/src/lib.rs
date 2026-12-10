@@ -65,7 +65,7 @@ pub use digest::{Algorithm, Digest, Hasher, ParseDigestError};
 pub use graph::CycleError;
 /// The timestamp type of [`Entry::generated_at`], re-exported from `jiff`.
 pub use jiff::Timestamp;
-pub use lockfile::{Entry, FORMAT_VERSION, Lockfile, LockfileError, Values};
+pub use lockfile::{Entry, FORMAT_VERSION, FormatProblem, Lockfile, LockfileError, Values};
 pub use path::{PathError, RelPath};
 pub use store::{Record, RecordError, RemoveError, Store};
 

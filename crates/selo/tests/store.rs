@@ -6,8 +6,8 @@ use std::{
 };
 
 use selo::{
-    Algorithm, CheckError, Digest, LockfileError, Meta, Reason, Record, RecordError, RelPath,
-    RemoveError, Report, Status, Store, Values,
+    Algorithm, CheckError, Digest, FormatProblem, LockfileError, Meta, Reason, Record, RecordError,
+    RelPath, RemoveError, Report, Status, Store, Values,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -212,9 +212,6 @@ fn rejects_invalid_lockfiles() {
         )
     };
     let cases = [
-        ("version = 2\n".to_owned(), "UnsupportedVersion"),
-        (String::new(), "Parse"),
-        ("version = \"1\"\n".to_owned(), "Parse"),
         ("version = 1\n[outputs\n".to_owned(), "Parse"),
         (entry("selo.lock", ""), "TracksItself"),
         (
@@ -236,20 +233,82 @@ fn rejects_invalid_lockfiles() {
             "Parse",
         ),
         (entry("a.pdf", "unknown = 1\n"), "Parse"),
-        (format!("{}\nextra = 1\n", "version = 1"), "Parse"),
+        ("version = 1\noutputs = 3\n".to_owned(), "Parse"),
     ];
     for (bad, kind) in cases {
         fs::write(fx.lockfile_path(), &bad).unwrap();
         let error = store.load().unwrap_err();
         let matches = match kind {
-            "UnsupportedVersion" => {
-                matches!(error, LockfileError::UnsupportedVersion { found: 2, .. })
-            }
             "TracksItself" => matches!(error, LockfileError::TracksItself { .. }),
             _ => matches!(error, LockfileError::Parse { .. }),
         };
         assert!(matches, "expected {kind} for:\n{bad}\ngot {error:?}");
     }
+}
+
+#[test]
+fn tells_other_formats_from_corruption() {
+    let fx = Fixture::new();
+    let store = fx.store::<()>();
+    let format_problem = |contents: &str| {
+        fs::write(fx.lockfile_path(), contents).unwrap();
+        match store.load().unwrap_err() {
+            LockfileError::Format { path, problem } => {
+                assert_eq!(path, fx.lockfile_path());
+                problem
+            }
+            error => panic!("expected a format error for:\n{contents}\ngot {error:?}"),
+        }
+    };
+
+    // texv 0.4 wrote `version = 1` with an `[[artifact]]` array.
+    let legacy = include_str!("fixtures/texv-legacy.lock");
+    assert_eq!(
+        format_problem(legacy),
+        FormatProblem::UnknownKey("artifact".into())
+    );
+    assert_eq!(format_problem(""), FormatProblem::MissingVersion);
+    assert_eq!(
+        format_problem("version = \"1\"\n"),
+        FormatProblem::MissingVersion
+    );
+    assert_eq!(
+        format_problem("[package]\nname = \"x\"\n"),
+        FormatProblem::MissingVersion
+    );
+    assert_eq!(
+        format_problem("version = 2\n"),
+        FormatProblem::UnsupportedVersion(2)
+    );
+    // The version is checked first, so a newer format reports it.
+    assert_eq!(
+        format_problem("version = 2\n[[artifact]]\npath = \"a\"\n"),
+        FormatProblem::UnsupportedVersion(2)
+    );
+    assert_eq!(
+        format_problem("version = 1\nextra = 1\n"),
+        FormatProblem::UnknownKey("extra".into())
+    );
+
+    fs::write(fx.lockfile_path(), legacy).unwrap();
+    let message = store.load().unwrap_err().to_string();
+    assert!(
+        message.ends_with("selo.lock' is not a selo lockfile of format version 1"),
+        "{message}"
+    );
+    assert!(matches!(
+        store.check(|_| None),
+        Err(CheckError::Lockfile(LockfileError::Format { .. }))
+    ));
+    fx.write("out.txt", "out");
+    let error = store
+        .record(Record::new(()).output(rel("out.txt")))
+        .unwrap_err();
+    assert!(
+        matches!(error, RecordError::Lockfile(LockfileError::Format { .. })),
+        "{error:?}"
+    );
+    assert_eq!(fx.lockfile_text(), legacy);
 }
 
 #[test]
