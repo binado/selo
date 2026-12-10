@@ -493,6 +493,14 @@ fn validate_checks_a_prospective_record_without_files() {
         .unwrap();
     assert_eq!(fx.lockfile_text(), before);
 
+    // The metadata is not used, so a store with real metadata can check a
+    // record whose metadata is not known yet.
+    let typed = fx.store::<Option<BuildMeta>>();
+    assert!(matches!(
+        typed.validate(&prospective("c.csv", &["a.csv"])),
+        Err(RecordError::Cycle(_))
+    ));
+
     fs::write(
         fx.lockfile_path(),
         include_str!("fixtures/texv-legacy.lock"),

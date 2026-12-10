@@ -130,6 +130,8 @@ impl<M> Lockfile<M> {
     /// yet, so a caller can refuse a recording before running the command
     /// that makes the outputs.
     ///
+    /// The record's metadata is not used, so it may have any type, such as
+    /// `()` when the real metadata is only known after the command runs.
     /// [`Store::validate`] also refuses a record that tracks the store's
     /// lockfile; [`Store::record`] runs both checks again before writing.
     ///
@@ -152,7 +154,7 @@ impl<M> Lockfile<M> {
     /// Returns [`RecordError::NoOutputs`], [`RecordError::Cycle`], or, for a
     /// record with [`protect_sources`](Record::protect_sources),
     /// [`RecordError::DropsSources`].
-    pub fn check_record(&self, record: &Record<M>) -> Result<(), RecordError> {
+    pub fn check_record<N>(&self, record: &Record<N>) -> Result<(), RecordError> {
         let outputs: BTreeSet<&RelPath> = record.outputs.iter().collect();
         if outputs.is_empty() {
             return Err(RecordError::NoOutputs);
@@ -435,7 +437,8 @@ impl<M: Meta> Store<M> {
     /// Check `record` against the lockfile on disk as [`record`](Self::record)
     /// would, without reading its outputs or sources, which need not exist
     /// yet. Use it to refuse a recording before running the command that
-    /// makes the outputs.
+    /// makes the outputs. As with [`Lockfile::check_record`], the record's
+    /// metadata may have any type.
     ///
     /// ```
     /// use std::fs;
@@ -474,12 +477,12 @@ impl<M: Meta> Store<M> {
     /// lockfile, would create a dependency cycle or
     /// [drop protected sources](Record::protect_sources), or if the lockfile
     /// cannot be read.
-    pub fn validate(&self, record: &Record<M>) -> Result<(), RecordError> {
+    pub fn validate<N>(&self, record: &Record<N>) -> Result<(), RecordError> {
         self.check_tracking(record)?;
         self.load()?.unwrap_or_default().check_record(record)
     }
 
-    fn check_tracking(&self, record: &Record<M>) -> Result<(), RecordError> {
+    fn check_tracking<N>(&self, record: &Record<N>) -> Result<(), RecordError> {
         if record.outputs.is_empty() {
             return Err(RecordError::NoOutputs);
         }
