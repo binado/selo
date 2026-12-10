@@ -1,0 +1,363 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, ErrorKind},
+    marker::PhantomData,
+    path::{Path, PathBuf},
+};
+
+use jiff::Timestamp;
+use thiserror::Error;
+
+use crate::{
+    Algorithm, CheckError, CycleError, Digest, Entry, Lockfile, LockfileError, Meta, RelPath,
+    Report, Values,
+    check::{self, hash_if_file},
+    graph::Graph,
+    lockfile::write_atomic,
+};
+
+/// Outputs to record, with the sources, values and metadata they were made
+/// from. Every output gets its own lockfile entry with the same sources,
+/// values and metadata.
+///
+/// ```
+/// use selo::{Algorithm, Record, RelPath};
+///
+/// let record = Record::new(())
+///     .output(RelPath::new("out/table.csv")?)
+///     .output(RelPath::new("out/plot.pdf")?)
+///     .source(RelPath::new("data/raw.csv")?)
+///     .value("script", Algorithm::Sha256.digest("python analyse.py"));
+/// assert_eq!(record.outputs.len(), 2);
+/// # Ok::<(), selo::PathError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record<M> {
+    /// Output files to record. They must exist when recording.
+    pub outputs: Vec<RelPath>,
+    /// Source files the outputs were made from. They must exist when
+    /// recording.
+    pub sources: Vec<RelPath>,
+    /// Digests of named non-file inputs.
+    pub values: Values,
+    /// Caller-defined metadata.
+    pub meta: M,
+}
+
+impl<M> Record<M> {
+    /// An empty record with the given metadata.
+    #[must_use]
+    pub fn new(meta: M) -> Self {
+        Self {
+            outputs: Vec::new(),
+            sources: Vec::new(),
+            values: Values::new(),
+            meta,
+        }
+    }
+
+    /// Add an output file.
+    #[must_use]
+    pub fn output(mut self, path: RelPath) -> Self {
+        self.outputs.push(path);
+        self
+    }
+
+    /// Add a source file.
+    #[must_use]
+    pub fn source(mut self, path: RelPath) -> Self {
+        self.sources.push(path);
+        self
+    }
+
+    /// Add or replace a named value digest.
+    #[must_use]
+    pub fn value(mut self, name: impl Into<String>, digest: Digest) -> Self {
+        self.values.insert(name.into(), digest);
+        self
+    }
+}
+
+/// Recording failed. The lockfile is unchanged.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RecordError {
+    /// The record has no outputs.
+    #[error("a record needs at least one output")]
+    NoOutputs,
+    /// The record lists the lockfile as an output or a source.
+    #[error("cannot record the lockfile '{0}' as an output or source")]
+    TracksLockfile(RelPath),
+    /// An output or source is not a regular file.
+    #[error("'{0}' does not exist or is not a regular file")]
+    NotAFile(RelPath),
+    /// An output or source could not be read.
+    #[error("could not read '{path}'")]
+    Io {
+        /// The file's path.
+        path: RelPath,
+        /// The I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The record would make the dependencies cyclic.
+    #[error(transparent)]
+    Cycle(#[from] CycleError),
+    /// The lockfile could not be read or written.
+    #[error(transparent)]
+    Lockfile(#[from] LockfileError),
+}
+
+/// Removing entries failed. The lockfile is unchanged.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RemoveError {
+    /// The path has no entry in the lockfile.
+    #[error("'{0}' is not recorded")]
+    NotRecorded(RelPath),
+    /// The lockfile could not be read or written.
+    #[error(transparent)]
+    Lockfile(#[from] LockfileError),
+}
+
+/// A provenance lockfile for files under a root directory.
+///
+/// `M` is the caller's per-entry metadata; use `()` for none.
+///
+/// ```
+/// use std::fs;
+///
+/// use selo::{Record, RelPath, Status, Store};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// fs::write(dir.path().join("input.csv"), "1,2,3")?;
+/// fs::write(dir.path().join("output.csv"), "6")?;
+///
+/// let store: Store = Store::new(dir.path(), RelPath::new("selo.lock")?);
+/// store.record(
+///     Record::new(())
+///         .output(RelPath::new("output.csv")?)
+///         .source(RelPath::new("input.csv")?),
+/// )?;
+/// assert!(store.check(|_| None)?.unwrap().is_fresh());
+///
+/// fs::write(dir.path().join("input.csv"), "1,2,3,4")?;
+/// let report = store.check(|_| None)?.unwrap();
+/// assert_eq!(report.get("output.csv").unwrap().status, Status::Stale);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Store<M = ()> {
+    root: PathBuf,
+    lockfile: RelPath,
+    header: Option<String>,
+    meta: PhantomData<fn() -> M>,
+}
+
+impl<M: Meta> Store<M> {
+    /// A store for files under `root`, with its lockfile at `lockfile`
+    /// relative to `root`. Nothing is read until a method needs it.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>, lockfile: RelPath) -> Self {
+        Self {
+            root: root.into(),
+            lockfile,
+            header: None,
+            meta: PhantomData,
+        }
+    }
+
+    /// Write `comment` as `#` comment lines above the lockfile contents.
+    #[must_use]
+    pub fn with_header(mut self, comment: impl Into<String>) -> Self {
+        self.header = Some(comment.into());
+        self
+    }
+
+    /// The root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The lockfile path relative to the root.
+    #[must_use]
+    pub fn lockfile(&self) -> &RelPath {
+        &self.lockfile
+    }
+
+    fn lockfile_path(&self) -> PathBuf {
+        self.lockfile.to_path(&self.root)
+    }
+
+    /// Read and validate the lockfile. Returns `None` if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LockfileError`] if the file cannot be read, has another
+    /// format version, does not match the format, tracks itself, or has
+    /// cyclic dependencies.
+    pub fn load(&self) -> Result<Option<Lockfile<M>>, LockfileError> {
+        let path = self.lockfile_path();
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(LockfileError::Read { path, source }),
+        };
+        Lockfile::parse(&raw, &path, &self.lockfile).map(Some)
+    }
+
+    fn save(&self, lockfile: &Lockfile<M>) -> Result<(), LockfileError> {
+        let path = self.lockfile_path();
+        lockfile.validate(&path, &self.lockfile)?;
+        let contents = lockfile.to_toml(self.header.as_deref())?;
+        write_atomic(&path, contents.as_bytes())
+            .map_err(|source| LockfileError::Write { path, source })
+    }
+
+    /// Hash the record's outputs and sources and write one entry per output,
+    /// replacing earlier entries for the same outputs. Repeated outputs and
+    /// sources count once.
+    ///
+    /// Everything is validated and hashed before the lockfile is written,
+    /// and the write is atomic, so a failed record leaves the lockfile as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecordError`] if the record has no outputs, tracks the
+    /// lockfile, names a file that is missing or unreadable, would create a
+    /// dependency cycle, or the lockfile cannot be read or written.
+    pub fn record(&self, record: Record<M>) -> Result<(), RecordError> {
+        let outputs: BTreeSet<RelPath> = record.outputs.into_iter().collect();
+        let sources: BTreeSet<RelPath> = record.sources.into_iter().collect();
+        if outputs.is_empty() {
+            return Err(RecordError::NoOutputs);
+        }
+        if outputs.contains(&self.lockfile) || sources.contains(&self.lockfile) {
+            return Err(RecordError::TracksLockfile(self.lockfile.clone()));
+        }
+
+        let mut lockfile = self.load()?.unwrap_or_else(Lockfile::empty);
+        let kept = lockfile
+            .entries()
+            .iter()
+            .filter(|(output, _)| !outputs.contains(*output))
+            .map(|(output, entry)| (output, entry.sources.keys().collect::<Vec<_>>()));
+        let added = outputs
+            .iter()
+            .map(|output| (output, sources.iter().collect::<Vec<_>>()));
+        Graph::build(kept.chain(added))?;
+
+        let source_digests = sources
+            .into_iter()
+            .map(|source| self.hash(&source).map(|digest| (source, digest)))
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let generated_at = now();
+        for output in outputs {
+            let digest = self.hash(&output)?;
+            lockfile.entries_mut().insert(
+                output,
+                Entry {
+                    digest,
+                    generated_at,
+                    sources: source_digests.clone(),
+                    values: record.values.clone(),
+                    meta: record.meta.clone(),
+                },
+            );
+        }
+        self.save(&lockfile)?;
+        Ok(())
+    }
+
+    fn hash(&self, path: &RelPath) -> Result<Digest, RecordError> {
+        hash_if_file(&path.to_path(&self.root), Algorithm::default())
+            .map_err(|source| RecordError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .ok_or_else(|| RecordError::NotAFile(path.clone()))
+    }
+
+    /// Check every recorded output against the files on disk and the
+    /// caller's current values, in dependency order. Returns `None` if the
+    /// lockfile does not exist.
+    ///
+    /// `current_values` is called once per output with its path and returns
+    /// the current digests of that output's named values. Any name whose
+    /// digest differs, or that is present on only one side, gives a
+    /// [`Reason::ValueChanged`](crate::Reason::ValueChanged). Returning
+    /// `None` skips the value comparison for that output, so `|_| None`
+    /// checks files only.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckError`] if the lockfile is invalid or a recorded file
+    /// exists but cannot be read.
+    pub fn check(
+        &self,
+        current_values: impl FnMut(&RelPath) -> Option<Values>,
+    ) -> Result<Option<Report<M>>, CheckError> {
+        let Some(lockfile) = self.load()? else {
+            return Ok(None);
+        };
+        let graph = lockfile.graph().map_err(|source| LockfileError::Cycle {
+            path: self.lockfile_path(),
+            source,
+        })?;
+        check::check(&self.root, lockfile, &graph, current_values).map(Some)
+    }
+
+    /// Remove the entries for `paths` and, if `prune` is set, every entry
+    /// whose output is no longer a regular file. Returns the removed output
+    /// paths: `paths` in the order given, then pruned ones in path order.
+    ///
+    /// The lockfile is written only if something was removed. Without a
+    /// lockfile, pruning alone removes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RemoveError`] if a path is not recorded or the lockfile
+    /// cannot be read or written.
+    pub fn remove(&self, paths: &[RelPath], prune: bool) -> Result<Vec<RelPath>, RemoveError> {
+        let Some(mut lockfile) = self.load()? else {
+            return match paths.first() {
+                Some(path) => Err(RemoveError::NotRecorded(path.clone())),
+                None => Ok(Vec::new()),
+            };
+        };
+        let mut removed = Vec::new();
+        for path in paths {
+            if removed.contains(path) {
+                continue;
+            }
+            if lockfile.entries_mut().remove(path).is_none() {
+                return Err(RemoveError::NotRecorded(path.clone()));
+            }
+            removed.push(path.clone());
+        }
+        if prune {
+            lockfile.entries_mut().retain(|output, _| {
+                let exists = output.to_path(&self.root).is_file();
+                if !exists {
+                    removed.push(output.clone());
+                }
+                exists
+            });
+        }
+        if !removed.is_empty() {
+            self.save(&lockfile)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// The current time truncated to whole seconds, so lockfiles stay short.
+fn now() -> Timestamp {
+    let now = Timestamp::now();
+    Timestamp::from_second(now.as_second()).unwrap_or(now)
+}

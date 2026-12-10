@@ -1,0 +1,421 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use jiff::Timestamp;
+use serde::{
+    Deserialize, Serialize,
+    de::{
+        DeserializeOwned,
+        value::{self, MapDeserializer, UnitDeserializer},
+    },
+};
+use thiserror::Error;
+use toml_edit::{DocumentMut, Item, Table};
+
+use crate::{CycleError, Digest, Meta, RelPath, graph::Graph};
+
+/// The lockfile format version this crate reads and writes.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Named digests of non-file inputs, such as script text or parameters.
+pub type Values = BTreeMap<String, Digest>;
+
+/// A validated lockfile: entries keyed by output path whose sources form no
+/// cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lockfile<M> {
+    entries: BTreeMap<RelPath, Entry<M>>,
+}
+
+/// What was recorded for one output file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Entry<M> {
+    /// The output file's digest when it was recorded.
+    pub digest: Digest,
+    /// When the output was recorded, in whole seconds.
+    pub generated_at: Timestamp,
+    /// Source files and their digests when the output was recorded.
+    pub sources: BTreeMap<RelPath, Digest>,
+    /// Digests of named non-file inputs supplied by the caller.
+    pub values: Values,
+    /// Caller-defined metadata, stored as the entry's `meta` table.
+    pub meta: M,
+}
+
+impl<M> Lockfile<M> {
+    pub(crate) fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// The entries keyed by output path, in path order.
+    #[must_use]
+    pub fn entries(&self) -> &BTreeMap<RelPath, Entry<M>> {
+        &self.entries
+    }
+
+    /// The entry recorded for an output path.
+    #[must_use]
+    pub fn get(&self, output: &str) -> Option<&Entry<M>> {
+        self.entries.get(output)
+    }
+
+    /// The number of entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the lockfile has no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn entries_mut(&mut self) -> &mut BTreeMap<RelPath, Entry<M>> {
+        &mut self.entries
+    }
+
+    pub(crate) fn into_entries(self) -> BTreeMap<RelPath, Entry<M>> {
+        self.entries
+    }
+
+    pub(crate) fn graph(&self) -> Result<Graph, CycleError> {
+        Graph::build(
+            self.entries
+                .iter()
+                .map(|(output, entry)| (output, entry.sources.keys())),
+        )
+    }
+}
+
+/// A lockfile could not be read, validated or written.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum LockfileError {
+    /// The file could not be read.
+    #[error("could not read lockfile '{}'", .path.display())]
+    Read {
+        /// The lockfile path.
+        path: PathBuf,
+        /// The I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The file could not be written.
+    #[error("could not write lockfile '{}'", .path.display())]
+    Write {
+        /// The lockfile path.
+        path: PathBuf,
+        /// The I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The file is not valid TOML or does not match the format, including
+    /// invalid paths and digests.
+    #[error("invalid lockfile '{}'", .path.display())]
+    Parse {
+        /// The lockfile path.
+        path: PathBuf,
+        /// The parser's error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// The file has a format version this crate does not read.
+    #[error(
+        "lockfile '{}' has format version {found}; expected {FORMAT_VERSION}",
+        .path.display()
+    )]
+    UnsupportedVersion {
+        /// The lockfile path.
+        path: PathBuf,
+        /// The version found in the file.
+        found: i64,
+    },
+    /// The lockfile lists itself as an output or a source.
+    #[error("lockfile '{}' must not track itself", .path.display())]
+    TracksItself {
+        /// The lockfile path.
+        path: PathBuf,
+    },
+    /// The entries' sources form a cycle.
+    #[error("invalid lockfile '{}'", .path.display())]
+    Cycle {
+        /// The lockfile path.
+        path: PathBuf,
+        /// The cycle.
+        #[source]
+        source: CycleError,
+    },
+    /// An entry has no `meta` table and the metadata type cannot be built
+    /// without one.
+    #[error("entry '{entry}' in lockfile '{}' has no meta table", .path.display())]
+    MissingMeta {
+        /// The lockfile path.
+        path: PathBuf,
+        /// The output path of the entry.
+        entry: RelPath,
+        /// Why the metadata type rejected an absent table.
+        #[source]
+        source: value::Error,
+    },
+    /// An entry's metadata could not be written as a TOML table.
+    #[error("could not write the meta table of entry '{entry}'")]
+    SerializeMeta {
+        /// The output path of the entry.
+        entry: RelPath,
+        /// The serializer's error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, bound = "M: DeserializeOwned")]
+struct RawLockfile<M> {
+    #[serde(rename = "version")]
+    _version: i64,
+    #[serde(default = "BTreeMap::new")]
+    outputs: BTreeMap<RelPath, RawEntry<M>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, bound = "M: DeserializeOwned")]
+struct RawEntry<M> {
+    digest: Digest,
+    generated_at: Timestamp,
+    #[serde(default)]
+    sources: BTreeMap<RelPath, Digest>,
+    #[serde(default)]
+    values: Values,
+    #[serde(default = "Option::default")]
+    meta: Option<M>,
+}
+
+/// Build metadata for an entry without a `meta` table: first from an empty
+/// table, then from a unit, so that both structs of optional fields and
+/// `()` or `Option<T>` work.
+fn absent_meta<M: DeserializeOwned>() -> Result<M, value::Error> {
+    let empty = MapDeserializer::<_, value::Error>::new(std::iter::empty::<(String, String)>());
+    M::deserialize(empty).or_else(|_| M::deserialize(UnitDeserializer::<value::Error>::new()))
+}
+
+impl<M: Meta> Lockfile<M> {
+    pub(crate) fn parse(raw: &str, path: &Path, lockfile: &RelPath) -> Result<Self, LockfileError> {
+        let parse_error = |source: Box<dyn std::error::Error + Send + Sync>| LockfileError::Parse {
+            path: path.to_owned(),
+            source,
+        };
+        let document: DocumentMut = raw.parse().map_err(|error| parse_error(Box::new(error)))?;
+        let found = document
+            .get("version")
+            .and_then(Item::as_integer)
+            .ok_or_else(|| parse_error("missing integer 'version'".into()))?;
+        if found != i64::from(FORMAT_VERSION) {
+            return Err(LockfileError::UnsupportedVersion {
+                path: path.to_owned(),
+                found,
+            });
+        }
+        let raw: RawLockfile<M> =
+            toml_edit::de::from_document(document).map_err(|error| parse_error(Box::new(error)))?;
+        let mut entries = BTreeMap::new();
+        for (output, entry) in raw.outputs {
+            let meta = match entry.meta {
+                Some(meta) => meta,
+                None => absent_meta().map_err(|source| LockfileError::MissingMeta {
+                    path: path.to_owned(),
+                    entry: output.clone(),
+                    source,
+                })?,
+            };
+            entries.insert(
+                output,
+                Entry {
+                    digest: entry.digest,
+                    generated_at: entry.generated_at,
+                    sources: entry.sources,
+                    values: entry.values,
+                    meta,
+                },
+            );
+        }
+        let parsed = Self { entries };
+        parsed.validate(path, lockfile)?;
+        Ok(parsed)
+    }
+
+    pub(crate) fn validate(&self, path: &Path, lockfile: &RelPath) -> Result<(), LockfileError> {
+        let tracks_itself = self.entries.contains_key(lockfile)
+            || self
+                .entries
+                .values()
+                .any(|entry| entry.sources.contains_key(lockfile));
+        if tracks_itself {
+            return Err(LockfileError::TracksItself {
+                path: path.to_owned(),
+            });
+        }
+        self.graph().map_err(|source| LockfileError::Cycle {
+            path: path.to_owned(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn to_toml(&self, header: Option<&str>) -> Result<String, LockfileError> {
+        let mut document = DocumentMut::new();
+        document.insert("version", toml_edit::value(i64::from(FORMAT_VERSION)));
+        let mut outputs = Table::new();
+        outputs.set_implicit(true);
+        for (output, entry) in &self.entries {
+            let mut table = Table::new();
+            table.insert("digest", toml_edit::value(entry.digest.to_string()));
+            table.insert(
+                "generated_at",
+                toml_edit::value(entry.generated_at.to_string()),
+            );
+            if !entry.sources.is_empty() {
+                table.insert("sources", Item::Table(digest_table(&entry.sources)));
+            }
+            if !entry.values.is_empty() {
+                table.insert("values", Item::Table(digest_table(&entry.values)));
+            }
+            if let Some(meta) = meta_table(output, &entry.meta)? {
+                table.insert("meta", Item::Table(meta));
+            }
+            outputs.insert(output.as_str(), Item::Table(table));
+        }
+        if !outputs.is_empty() {
+            document.insert("outputs", Item::Table(outputs));
+        }
+        let mut contents = String::new();
+        if let Some(header) = header {
+            for line in header.lines() {
+                if line.is_empty() {
+                    contents.push_str("#\n");
+                } else {
+                    contents.push_str("# ");
+                    contents.push_str(line);
+                    contents.push('\n');
+                }
+            }
+        }
+        contents.push_str(&document.to_string());
+        Ok(contents)
+    }
+}
+
+fn digest_table<K: AsRef<str>>(digests: &BTreeMap<K, Digest>) -> Table {
+    let mut table = Table::new();
+    for (key, digest) in digests {
+        table.insert(key.as_ref(), toml_edit::value(digest.to_string()));
+    }
+    table
+}
+
+/// Serialize metadata as a table. A unit, `None` or an empty table writes
+/// no `meta` table at all.
+fn meta_table<M: Serialize>(output: &RelPath, meta: &M) -> Result<Option<Table>, LockfileError> {
+    let serialize_error =
+        |source: Box<dyn std::error::Error + Send + Sync>| LockfileError::SerializeMeta {
+            entry: output.clone(),
+            source,
+        };
+    match meta.serialize(toml_edit::ser::ValueSerializer::new()) {
+        Ok(toml_edit::Value::InlineTable(table)) if table.is_empty() => Ok(None),
+        Ok(toml_edit::Value::InlineTable(table)) => Ok(Some(table.into_table())),
+        Ok(_) => Err(serialize_error(
+            "metadata must serialize as a table, a unit or None".into(),
+        )),
+        Err(
+            toml_edit::ser::Error::UnsupportedNone
+            | toml_edit::ser::Error::UnsupportedType(Some("unit")),
+        ) => Ok(None),
+        Err(error) => Err(serialize_error(Box::new(error))),
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `contents` to a temporary file next to `path`, then rename it over
+/// `path`, so readers see either the old or the new file. The temporary file
+/// is removed on failure. An existing file's permissions are kept.
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "selo".into(), |name| name.to_string_lossy().into_owned());
+    let temp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        if let Ok(existing) = fs::metadata(path) {
+            file.set_permissions(existing.permissions())?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::write_atomic;
+
+    #[test]
+    fn failed_atomic_write_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("selo.lock");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("occupant"), b"x").unwrap();
+
+        assert!(write_atomic(&target, b"version = 1\n").is_err());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["selo.lock"]);
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("selo.lock");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
