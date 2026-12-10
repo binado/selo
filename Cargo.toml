@@ -7,7 +7,7 @@ resolver = "3"
 version = "0.1.0"
 authors = ["binado <bernardopveronese@gmail.com>"]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/binado/selo"
 

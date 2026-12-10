@@ -128,5 +128,5 @@ owns the `meta` schema, including any version field of its own.
 - No execution: selo never runs commands. Run them yourself, then record.
 - No stat cache yet: every check hashes every recorded file.
 
-MSRV is Rust 1.88. Licensed under MIT. See the
+MSRV is Rust 1.85. Licensed under MIT. See the
 [repository](https://github.com/binado/selo) for the workspace.

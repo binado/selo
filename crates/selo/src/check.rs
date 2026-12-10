@@ -298,7 +298,7 @@ pub(crate) fn check<M: Meta>(
                 Some(current) if current != *recorded => Some(Reason::SourceModified {
                     path: source.clone(),
                 }),
-                Some(_) => match statuses[source_node.index()] {
+                Some(_) => match statuses.get(source_node.index()).copied().flatten() {
                     Some(Status::Stale) => Some(Reason::UpstreamStale {
                         path: source.clone(),
                     }),

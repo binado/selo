@@ -10,7 +10,7 @@ jobs:
   test:
     strategy:
       matrix:
-        rust: ["1.88", stable]
+        rust: ["1.85", stable]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,6 +18,11 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
+      # Cargo.lock pins the newest dependencies. Resolve them again on the
+      # MSRV, as a user of that toolchain would: sha2 0.11.1 and later need
+      # Rust 1.88, so the MSRV build gets sha2 0.11.0.
+      - if: matrix.rust != 'stable'
+        run: cargo generate-lockfile
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --workspace --all-features
