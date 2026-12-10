@@ -77,6 +77,24 @@ absolute, start with a Windows drive such as `C:`, or contain `..`.
 `RelPath` enforces this on every platform, and its helpers (`join`,
 `strip_prefix`, `starts_with`, `parent`, `file_name`) only return valid paths.
 
+## API overview
+
+| Item                                  | Purpose                                                                    |
+|---------------------------------------|----------------------------------------------------------------------------|
+| `Store::record(Record)`               | Hash the record's files and replace the outputs' entries.                  |
+| `Store::validate(&Record)`            | Run `record`'s checks without reading the record's files.                  |
+| `Record::protect_sources()`           | Refuse to drop sources an output was recorded with.                        |
+| `Store::check(values)`                | Load the lockfile and classify every output.                               |
+| `Store::check_lockfile(lockfile, ..)` | Classify the outputs of a lockfile that is already loaded.                 |
+| `Store::remove(paths, prune)`         | Remove entries, and optionally those whose output is gone.                 |
+| `Store::load()`                       | Read and validate the lockfile.                                            |
+| `Lockfile::from_entries(map)`         | Build a lockfile from entries, such as ones imported from another format.  |
+| `Lockfile::check_record(&Record)`     | Check a record for cycles against a loaded lockfile, without any I/O.      |
+| `Store::save(&lockfile)`              | Write a lockfile atomically; `Store::render` returns the same text.        |
+
+Building or loading a `Lockfile` refuses cyclic sources, so every lockfile
+that `save` writes is acyclic.
+
 ## Lockfile format
 
 Format version 1. Entries are keyed by output path and written in path order,
