@@ -74,7 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 All paths are relative to the store's root, use `/` separators, and may not be
 absolute, start with a Windows drive such as `C:`, or contain `..`.
-`RelPath` enforces this on every platform.
+`RelPath` enforces this on every platform, and its helpers (`join`,
+`strip_prefix`, `starts_with`, `parent`, `file_name`) only return valid paths.
 
 ## Lockfile format
 
