@@ -2,6 +2,10 @@
 
 Content-hashed provenance lockfiles with dependency tracking for generated files.
 
+The library lives in [`crates/selo`](crates/selo). Its
+[README](crates/selo/README.md) covers usage, the lockfile format and the
+non-goals.
+
 ## Setup
 
 Install [Rust](https://rustup.rs/) 1.88 or newer and
