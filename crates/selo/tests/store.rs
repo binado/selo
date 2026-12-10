@@ -505,6 +505,69 @@ fn validate_checks_a_prospective_record_without_files() {
 }
 
 #[test]
+fn protect_sources_refuses_to_drop_recorded_sources() {
+    let fx = Fixture::new();
+    for name in ["x.csv", "y.csv", "z.csv", "out.txt", "other.txt"] {
+        fx.write(name, name);
+    }
+    let store = fx.store::<()>();
+    record(&store, (), &["out.txt"], &["x.csv", "y.csv"]);
+    let before = fx.lockfile_text();
+    let protected = |outputs: &[&str], sources: &[&str]| {
+        let mut record = Record::new(()).protect_sources();
+        record.outputs = outputs.iter().map(|path| rel(path)).collect();
+        record.sources = sources.iter().map(|path| rel(path)).collect();
+        record
+    };
+    let dropped = |error: RecordError| match error {
+        RecordError::DropsSources { output, dropped } => (output, dropped),
+        error => panic!("{error:?}"),
+    };
+
+    let error = store
+        .record(protected(&["other.txt", "out.txt"], &[]))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "recording 'out.txt' would drop 2 of its recorded sources"
+    );
+    assert_eq!(
+        dropped(error),
+        (rel("out.txt"), vec![rel("x.csv"), rel("y.csv")])
+    );
+    let error = store
+        .record(protected(&["out.txt"], &["x.csv", "z.csv"]))
+        .unwrap_err();
+    assert_eq!(dropped(error), (rel("out.txt"), vec![rel("y.csv")]));
+    assert_eq!(fx.lockfile_text(), before);
+
+    // The same check applies before the outputs exist.
+    let error = store
+        .validate(&protected(&["out.txt"], &["missing.csv"]))
+        .unwrap_err();
+    assert_eq!(
+        dropped(error),
+        (rel("out.txt"), vec![rel("x.csv"), rel("y.csv")])
+    );
+
+    // New outputs and supersets of the recorded sources are fine.
+    store.record(protected(&["other.txt"], &[])).unwrap();
+    store
+        .record(protected(&["out.txt"], &["x.csv", "y.csv", "z.csv"]))
+        .unwrap();
+    let sources = |store: &Store<()>| -> Vec<String> {
+        let lockfile = store.load().unwrap().unwrap();
+        let entry = lockfile.get("out.txt").unwrap();
+        entry.sources.keys().map(ToString::to_string).collect()
+    };
+    assert_eq!(sources(&store), ["x.csv", "y.csv", "z.csv"]);
+
+    // Without the option, an entry is replaced whole.
+    record(&store, (), &["out.txt"], &[]);
+    assert_eq!(sources(&store), Vec::<String>::new());
+}
+
+#[test]
 fn staleness_propagates_and_rebuild_order_is_topological() {
     let fx = Fixture::new();
     fx.write("scripts/sim.py", "sim-v1");

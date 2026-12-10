@@ -44,6 +44,11 @@ pub struct Record<M> {
     pub values: Values,
     /// Caller-defined metadata.
     pub meta: M,
+    /// Refuse to replace an entry whose recorded sources are not all among
+    /// [`sources`](Self::sources), with [`RecordError::DropsSources`].
+    /// Off by default: an entry is replaced whole. Set it with
+    /// [`protect_sources`](Self::protect_sources).
+    pub protect_sources: bool,
 }
 
 impl<M> Record<M> {
@@ -55,6 +60,7 @@ impl<M> Record<M> {
             sources: Vec::new(),
             values: Values::new(),
             meta,
+            protect_sources: false,
         }
     }
 
@@ -76,6 +82,43 @@ impl<M> Record<M> {
     #[must_use]
     pub fn value(mut self, name: impl Into<String>, digest: Digest) -> Self {
         self.values.insert(name.into(), digest);
+        self
+    }
+
+    /// Refuse to drop sources that an output was recorded with. The check
+    /// runs on the lockfile that [`Store::record`] loads and then writes, so
+    /// the caller needs no separate load. It does not lock the file against
+    /// other processes.
+    ///
+    /// ```
+    /// use std::fs;
+    ///
+    /// use selo::{Record, RecordError, RelPath, Store};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// fs::write(dir.path().join("raw.csv"), "1,2")?;
+    /// fs::write(dir.path().join("table.csv"), "3")?;
+    /// let store: Store = Store::new(dir.path(), RelPath::new("selo.lock")?);
+    /// store.record(
+    ///     Record::new(())
+    ///         .output(RelPath::new("table.csv")?)
+    ///         .source(RelPath::new("raw.csv")?),
+    /// )?;
+    ///
+    /// let error = store
+    ///     .record(Record::new(()).output(RelPath::new("table.csv")?).protect_sources())
+    ///     .unwrap_err();
+    /// let RecordError::DropsSources { output, dropped } = error else {
+    ///     panic!("{error}");
+    /// };
+    /// assert_eq!((output.as_str(), dropped), ("table.csv", vec![RelPath::new("raw.csv")?]));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn protect_sources(mut self) -> Self {
+        self.protect_sources = true;
         self
     }
 }
@@ -106,7 +149,9 @@ impl<M> Lockfile<M> {
     ///
     /// # Errors
     ///
-    /// Returns [`RecordError::NoOutputs`] or [`RecordError::Cycle`].
+    /// Returns [`RecordError::NoOutputs`], [`RecordError::Cycle`], or, for a
+    /// record with [`protect_sources`](Record::protect_sources),
+    /// [`RecordError::DropsSources`].
     pub fn check_record(&self, record: &Record<M>) -> Result<(), RecordError> {
         let outputs: BTreeSet<&RelPath> = record.outputs.iter().collect();
         if outputs.is_empty() {
@@ -122,6 +167,26 @@ impl<M> Lockfile<M> {
             .iter()
             .map(|output| (*output, sources.iter().copied().collect::<Vec<_>>()));
         Graph::build(kept.chain(added))?;
+
+        if record.protect_sources {
+            for output in outputs {
+                let Some(entry) = self.get(output.as_str()) else {
+                    continue;
+                };
+                let dropped: Vec<RelPath> = entry
+                    .sources
+                    .keys()
+                    .filter(|source| !sources.contains(source))
+                    .cloned()
+                    .collect();
+                if !dropped.is_empty() {
+                    return Err(RecordError::DropsSources {
+                        output: output.clone(),
+                        dropped,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -151,6 +216,19 @@ pub enum RecordError {
     /// The record would make the dependencies cyclic.
     #[error(transparent)]
     Cycle(#[from] CycleError),
+    /// The record has [`protect_sources`](Record::protect_sources) set and
+    /// would replace an entry whose recorded sources it does not list.
+    #[error(
+        "recording '{output}' would drop {count} of its recorded sources",
+        count = .dropped.len()
+    )]
+    DropsSources {
+        /// The output whose entry would be replaced.
+        output: RelPath,
+        /// Its recorded sources that the record does not list, in path
+        /// order.
+        dropped: Vec<RelPath>,
+    },
     /// The lockfile could not be read or written.
     #[error(transparent)]
     Lockfile(#[from] LockfileError),
@@ -323,7 +401,8 @@ impl<M: Meta> Store<M> {
     ///
     /// Returns a [`RecordError`] if the record has no outputs, tracks the
     /// lockfile, names a file that is missing or unreadable, would create a
-    /// dependency cycle, or the lockfile cannot be read or written.
+    /// dependency cycle or [drop protected sources](Record::protect_sources),
+    /// or the lockfile cannot be read or written.
     pub fn record(&self, record: Record<M>) -> Result<(), RecordError> {
         self.check_tracking(&record)?;
         let mut lockfile = self.load()?.unwrap_or_default();
@@ -392,7 +471,8 @@ impl<M: Meta> Store<M> {
     /// # Errors
     ///
     /// Returns a [`RecordError`] if the record has no outputs, tracks the
-    /// lockfile, or would create a dependency cycle, or if the lockfile
+    /// lockfile, would create a dependency cycle or
+    /// [drop protected sources](Record::protect_sources), or if the lockfile
     /// cannot be read.
     pub fn validate(&self, record: &Record<M>) -> Result<(), RecordError> {
         self.check_tracking(record)?;
