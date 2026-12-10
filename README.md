@@ -38,23 +38,6 @@ cargo test --workspace --all-features
 cargo build --workspace --all-features
 ```
 
-## Update from the template
-
-The template runs `cargo generate-lockfile`, so updates must explicitly trust it:
-
-```console
-copier update --trust
-```
-
-Pinned to the Copier release this template targets:
-
-```console
-uvx copier@9.19.1 update --trust
-```
-
-Review the changes, run `mise run ci`, and commit the template updates together
-with the refreshed `Cargo.lock`.
-
 ## License
 
 MIT. See [LICENSE](LICENSE).
