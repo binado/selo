@@ -520,11 +520,47 @@ impl<M: Meta> Store<M> {
         let Some(lockfile) = self.load()? else {
             return Ok(None);
         };
-        let graph = lockfile.graph().map_err(|source| LockfileError::Cycle {
-            path: self.lockfile_path(),
-            source,
-        })?;
-        check::check(&self.root, lockfile, &graph, current_values).map(Some)
+        self.check_lockfile(lockfile, current_values).map(Some)
+    }
+
+    /// Like [`check`](Self::check), for a lockfile the caller has already
+    /// loaded, for example to validate its entries first, so that it is not
+    /// read and parsed twice. The entries move into the report's
+    /// [`recorded`](crate::EntryReport::recorded) fields.
+    ///
+    /// ```
+    /// use std::fs;
+    ///
+    /// use selo::{Record, RelPath, Store};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// fs::write(dir.path().join("paper.pdf"), "pdf")?;
+    /// let store: Store = Store::new(dir.path(), RelPath::new("selo.lock")?);
+    /// store.record(Record::new(()).output(RelPath::new("paper.pdf")?))?;
+    ///
+    /// let lockfile = store.load()?.expect("just recorded");
+    /// assert!(lockfile.entries().keys().all(|output| output.as_str().ends_with(".pdf")));
+    /// assert!(store.check_lockfile(lockfile, |_| None)?.is_fresh());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckError`] if `lockfile` tracks this store's lockfile
+    /// or a recorded file exists but cannot be read.
+    pub fn check_lockfile(
+        &self,
+        lockfile: Lockfile<M>,
+        current_values: impl FnMut(&RelPath) -> Option<Values>,
+    ) -> Result<Report<M>, CheckError> {
+        let path = self.lockfile_path();
+        lockfile.check_not_tracking(&path, &self.lockfile)?;
+        let graph = lockfile
+            .graph()
+            .map_err(|source| LockfileError::Cycle { path, source })?;
+        check::check(&self.root, lockfile, &graph, current_values)
     }
 
     /// Remove the entries for `paths` and, if `prune` is set, every entry

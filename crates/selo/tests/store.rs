@@ -568,6 +568,38 @@ fn protect_sources_refuses_to_drop_recorded_sources() {
 }
 
 #[test]
+fn check_lockfile_reuses_a_loaded_lockfile() {
+    let fx = Fixture::new();
+    fx.write("in.txt", "in");
+    fx.write("out.txt", "out");
+    let store = fx.store::<()>();
+    record(&store, (), &["out.txt"], &["in.txt"]);
+    fx.write("in.txt", "in-2");
+
+    let lockfile = store.load().unwrap().unwrap();
+    // The lockfile on disk is not read again.
+    fs::remove_file(fx.lockfile_path()).unwrap();
+    let report = store.check_lockfile(lockfile.clone(), |_| None).unwrap();
+    assert_eq!(status(&report, "out.txt"), Status::Stale);
+    assert_eq!(
+        &report.get("out.txt").unwrap().recorded,
+        lockfile.get("out.txt").unwrap()
+    );
+
+    // A lockfile built in memory may not track the store's own lockfile.
+    let mut entries = lockfile.into_entries();
+    entries.insert(
+        rel("selo.lock"),
+        Entry::new(sha("lock"), Timestamp::UNIX_EPOCH, ()),
+    );
+    let tracking = Lockfile::from_entries(entries).unwrap();
+    assert!(matches!(
+        store.check_lockfile(tracking, |_| None),
+        Err(CheckError::Lockfile(LockfileError::TracksItself { .. }))
+    ));
+}
+
+#[test]
 fn staleness_propagates_and_rebuild_order_is_topological() {
     let fx = Fixture::new();
     fx.write("scripts/sim.py", "sim-v1");
