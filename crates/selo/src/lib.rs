@@ -1,17 +1,7 @@
-//! Greeting API.
+//! Content-hashed provenance lockfiles for generated files.
 
-/// Return a greeting that includes this package's name.
-#[must_use]
-pub fn hello() -> String {
-    format!("Hello from {}!", env!("CARGO_PKG_NAME"))
-}
+mod digest;
+mod path;
 
-#[cfg(test)]
-mod tests {
-    use super::hello;
-
-    #[test]
-    fn greeting_names_the_crate() {
-        assert_eq!(hello(), format!("Hello from {}!", env!("CARGO_PKG_NAME")));
-    }
-}
+pub use digest::{Algorithm, Digest, Hasher, ParseDigestError};
+pub use path::{PathError, RelPath};
