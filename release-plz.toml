@@ -1,0 +1,8 @@
+[workspace]
+# Only tag and publish when the Release PR is merged, not on every push to main.
+release_always = false
+# No crates.io baseline yet; cargo-semver-checks has nothing to compare against.
+semver_check = false
+
+[[package]]
+name = "selo"

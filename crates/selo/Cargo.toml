@@ -1,0 +1,15 @@
+[package]
+name = "selo"
+description = "Content-hashed provenance lockfiles with dependency tracking for generated files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+include = ["src/**", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+

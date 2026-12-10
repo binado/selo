@@ -1,0 +1,13 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY.
+_commit: d1499b3
+_src_path: gh:binado/rsquick
+author_email: bernardopveronese@gmail.com
+author_name: binado
+crate_kind: library
+crate_name: selo
+description: Content-hashed provenance lockfiles with dependency tracking for generated
+    files.
+github_username: binado
+license: MIT
+project_name: selo
+rust_version: '1.88'
