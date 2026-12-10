@@ -110,3 +110,7 @@ impl<M: Meta> Meta for Option<M> {
         self.as_ref().is_some_and(Meta::tainted)
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
