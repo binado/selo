@@ -11,8 +11,9 @@ use thiserror::Error;
 /// A normalized path relative to a [`Store`](crate::Store)'s root.
 ///
 /// It is non-empty, uses `/` separators, and has no `.`, `..` or empty
-/// segments, no backslashes and no control characters, so each file has
-/// exactly one spelling in a lockfile.
+/// segments, no backslashes, no control characters and no Windows drive
+/// prefix such as `C:`, so each file has exactly one spelling in a lockfile
+/// on every platform.
 ///
 /// ```
 /// use std::path::Path;
@@ -22,6 +23,7 @@ use thiserror::Error;
 /// assert_eq!(RelPath::new("figures/plot.pdf")?.as_str(), "figures/plot.pdf");
 /// assert!(RelPath::new("../escape.pdf").is_err());
 /// assert!(RelPath::new("/etc/passwd").is_err());
+/// assert!(RelPath::new("C:/windows").is_err());
 /// assert!(RelPath::new("a//b").is_err());
 ///
 /// // Converting from a `Path` normalizes the separators that `Path` ignores.
@@ -44,7 +46,7 @@ impl RelPath {
         if path.is_empty() {
             return Err(PathError::Empty);
         }
-        if path.starts_with('/') {
+        if path.starts_with('/') || has_drive_prefix(&path) {
             return Err(PathError::Absolute(path));
         }
         if path.split('/').any(|segment| segment == "..") {
@@ -72,6 +74,12 @@ impl RelPath {
     pub fn to_path(&self, root: &Path) -> PathBuf {
         root.join(&self.0)
     }
+}
+
+/// Whether the path starts with a Windows drive letter and colon, such as
+/// `C:` in `C:/x` or `C:x`.
+fn has_drive_prefix(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
 }
 
 impl TryFrom<&Path> for RelPath {
@@ -159,7 +167,7 @@ pub enum PathError {
     /// The path is empty.
     #[error("path must not be empty")]
     Empty,
-    /// The path is absolute.
+    /// The path is absolute or starts with a Windows drive prefix.
     #[error("path '{0}' must be relative")]
     Absolute(String),
     /// The path has a `..` component.
@@ -192,6 +200,29 @@ mod tests {
         assert_eq!(RelPath::new(""), Err(PathError::Empty));
         assert!(matches!(RelPath::new("a/../b"), Err(PathError::Escapes(_))));
         assert!(matches!(RelPath::new("/a"), Err(PathError::Absolute(_))));
+    }
+
+    #[test]
+    fn rejects_windows_prefixes_on_every_platform() {
+        for bad in ["C:/x", "C:x", "c:/x", "C:"] {
+            assert!(
+                matches!(RelPath::new(bad), Err(PathError::Absolute(_))),
+                "{bad:?}"
+            );
+        }
+        for bad in ["\\\\server\\share\\x", "\\x", "a\\b"] {
+            assert!(
+                matches!(RelPath::new(bad), Err(PathError::NotNormal(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_colons_that_are_not_a_drive_prefix() {
+        for good in ["a/b:c", "ab:c", "1:x", "a/C:x", "file:name.txt"] {
+            assert_eq!(RelPath::new(good).unwrap().as_str(), good);
+        }
     }
 
     #[test]

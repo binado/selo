@@ -70,7 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 All paths are relative to the store's root, use `/` separators, and may not be
-absolute or contain `..`. `RelPath` enforces this.
+absolute, start with a Windows drive such as `C:`, or contain `..`.
+`RelPath` enforces this on every platform.
 
 ## Lockfile format
 
