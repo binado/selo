@@ -36,7 +36,25 @@ pub struct Lockfile<M> {
 }
 
 /// What was recorded for one output file.
+///
+/// Build one with [`Entry::new`], then set its sources and values.
+///
+/// ```
+/// use selo::{Algorithm, Entry, RelPath, Timestamp};
+///
+/// let mut entry = Entry::new(
+///     Algorithm::Sha256.digest("plot"),
+///     "2026-12-09T14:30:00Z".parse::<Timestamp>()?,
+///     (),
+/// );
+/// entry
+///     .sources
+///     .insert(RelPath::new("data.csv")?, Algorithm::Sha256.digest("1,2,3"));
+/// assert!(entry.values.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Entry<M> {
     /// The output file's digest when it was recorded.
     pub digest: Digest,
@@ -48,6 +66,21 @@ pub struct Entry<M> {
     pub values: Values,
     /// Caller-defined metadata, stored as the entry's `meta` table.
     pub meta: M,
+}
+
+impl<M> Entry<M> {
+    /// An entry for an output with `digest`, recorded at `generated_at`,
+    /// without sources or values.
+    #[must_use]
+    pub fn new(digest: Digest, generated_at: Timestamp, meta: M) -> Self {
+        Self {
+            digest,
+            generated_at,
+            sources: BTreeMap::new(),
+            values: Values::new(),
+            meta,
+        }
+    }
 }
 
 impl<M> Lockfile<M> {

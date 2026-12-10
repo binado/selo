@@ -33,6 +33,7 @@ use crate::{
 /// # Ok::<(), selo::PathError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Record<M> {
     /// Output files to record. They must exist when recording.
     pub outputs: Vec<RelPath>,

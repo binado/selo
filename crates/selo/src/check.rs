@@ -18,6 +18,7 @@ use crate::{Algorithm, Digest, Entry, LockfileError, Meta, RelPath, Values, grap
 /// `Stale`, `Tainted`, `Fresh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Status {
     /// The output and all its inputs match the lockfile.
     Fresh,
@@ -53,6 +54,7 @@ impl fmt::Display for Status {
 /// Why an output is not fresh, beyond its own file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Reason {
     /// A source file's digest differs from the recorded one.
     SourceModified {
