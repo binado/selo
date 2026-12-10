@@ -433,6 +433,78 @@ fn rejects_cycles_on_load_and_on_record() {
 }
 
 #[test]
+fn validate_checks_a_prospective_record_without_files() {
+    let fx = Fixture::new();
+    let store = fx.store::<()>();
+    let prospective = |output: &str, sources: &[&str]| {
+        let mut record = Record::new(()).output(rel(output));
+        record.sources = sources.iter().map(|path| rel(path)).collect();
+        record
+    };
+
+    // Without a lockfile, only the record itself can be wrong.
+    store.validate(&prospective("a.csv", &["b.csv"])).unwrap();
+    assert!(matches!(
+        store.validate(&prospective("a.csv", &["a.csv"])),
+        Err(RecordError::Cycle(_))
+    ));
+    assert!(matches!(
+        store.validate(&Record::new(())),
+        Err(RecordError::NoOutputs)
+    ));
+    assert!(matches!(
+        store.validate(&prospective("a.csv", &["selo.lock"])),
+        Err(RecordError::TracksLockfile(_))
+    ));
+    assert!(!fx.lockfile_path().exists());
+
+    fx.write("a.csv", "a");
+    fx.write("b.csv", "b");
+    fx.write("c.csv", "c");
+    record(&store, (), &["a.csv"], &["b.csv"]);
+    record(&store, (), &["b.csv"], &["c.csv"]);
+    let before = fx.lockfile_text();
+
+    // `missing.csv` does not exist; a cycle through it is still found.
+    let error = store
+        .validate(&prospective("c.csv", &["missing.csv", "a.csv"]))
+        .unwrap_err();
+    let RecordError::Cycle(cycle) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        cycle.to_string(),
+        "dependency cycle: c.csv -> b.csv -> a.csv -> c.csv"
+    );
+    store
+        .validate(&prospective("new.pdf", &["a.csv", "missing.csv"]))
+        .unwrap();
+    // Re-recording `b.csv` without sources replaces the edge that would
+    // close the cycle.
+    store.validate(&prospective("b.csv", &[])).unwrap();
+
+    let lockfile = store.load().unwrap().unwrap();
+    assert!(matches!(
+        lockfile.check_record(&prospective("c.csv", &["a.csv"])),
+        Err(RecordError::Cycle(_))
+    ));
+    lockfile
+        .check_record(&prospective("selo.lock", &[]))
+        .unwrap();
+    assert_eq!(fx.lockfile_text(), before);
+
+    fs::write(
+        fx.lockfile_path(),
+        include_str!("fixtures/texv-legacy.lock"),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.validate(&prospective("new.pdf", &[])),
+        Err(RecordError::Lockfile(LockfileError::Format { .. }))
+    ));
+}
+
+#[test]
 fn staleness_propagates_and_rebuild_order_is_topological() {
     let fx = Fixture::new();
     fx.write("scripts/sim.py", "sim-v1");

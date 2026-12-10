@@ -80,6 +80,52 @@ impl<M> Record<M> {
     }
 }
 
+impl<M> Lockfile<M> {
+    /// Check that `record` could be recorded into this lockfile, without
+    /// reading any file: it has outputs, and its sources, with the entries
+    /// it would replace, form no cycle. Outputs and sources need not exist
+    /// yet, so a caller can refuse a recording before running the command
+    /// that makes the outputs.
+    ///
+    /// [`Store::validate`] also refuses a record that tracks the store's
+    /// lockfile; [`Store::record`] runs both checks again before writing.
+    ///
+    /// ```
+    /// use selo::{Lockfile, Record, RecordError, RelPath};
+    ///
+    /// let lockfile: Lockfile<()> = Lockfile::default();
+    /// let record = Record::new(())
+    ///     .output(RelPath::new("a.csv")?)
+    ///     .source(RelPath::new("a.csv")?);
+    /// let Err(RecordError::Cycle(cycle)) = lockfile.check_record(&record) else {
+    ///     panic!("expected a cycle");
+    /// };
+    /// assert_eq!(cycle.to_string(), "output 'a.csv' lists itself as a source");
+    /// # Ok::<(), selo::PathError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecordError::NoOutputs`] or [`RecordError::Cycle`].
+    pub fn check_record(&self, record: &Record<M>) -> Result<(), RecordError> {
+        let outputs: BTreeSet<&RelPath> = record.outputs.iter().collect();
+        if outputs.is_empty() {
+            return Err(RecordError::NoOutputs);
+        }
+        let sources: BTreeSet<&RelPath> = record.sources.iter().collect();
+        let kept = self
+            .entries()
+            .iter()
+            .filter(|(output, _)| !outputs.contains(output))
+            .map(|(output, entry)| (output, entry.sources.keys().collect::<Vec<_>>()));
+        let added = outputs
+            .iter()
+            .map(|output| (*output, sources.iter().copied().collect::<Vec<_>>()));
+        Graph::build(kept.chain(added))?;
+        Ok(())
+    }
+}
+
 /// Recording failed. The lockfile is unchanged.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -279,26 +325,12 @@ impl<M: Meta> Store<M> {
     /// lockfile, names a file that is missing or unreadable, would create a
     /// dependency cycle, or the lockfile cannot be read or written.
     pub fn record(&self, record: Record<M>) -> Result<(), RecordError> {
+        self.check_tracking(&record)?;
+        let mut lockfile = self.load()?.unwrap_or_default();
+        lockfile.check_record(&record)?;
+
         let outputs: BTreeSet<RelPath> = record.outputs.into_iter().collect();
         let sources: BTreeSet<RelPath> = record.sources.into_iter().collect();
-        if outputs.is_empty() {
-            return Err(RecordError::NoOutputs);
-        }
-        if outputs.contains(&self.lockfile) || sources.contains(&self.lockfile) {
-            return Err(RecordError::TracksLockfile(self.lockfile.clone()));
-        }
-
-        let mut lockfile = self.load()?.unwrap_or_default();
-        let kept = lockfile
-            .entries()
-            .iter()
-            .filter(|(output, _)| !outputs.contains(*output))
-            .map(|(output, entry)| (output, entry.sources.keys().collect::<Vec<_>>()));
-        let added = outputs
-            .iter()
-            .map(|output| (output, sources.iter().collect::<Vec<_>>()));
-        Graph::build(kept.chain(added))?;
-
         let source_digests = sources
             .into_iter()
             .map(|source| self.hash(&source).map(|digest| (source, digest)))
@@ -318,6 +350,62 @@ impl<M: Meta> Store<M> {
             );
         }
         self.save(&lockfile)?;
+        Ok(())
+    }
+
+    /// Check `record` against the lockfile on disk as [`record`](Self::record)
+    /// would, without reading its outputs or sources, which need not exist
+    /// yet. Use it to refuse a recording before running the command that
+    /// makes the outputs.
+    ///
+    /// ```
+    /// use std::fs;
+    ///
+    /// use selo::{Record, RecordError, RelPath, Store};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// fs::write(dir.path().join("raw.csv"), "1,2")?;
+    /// fs::write(dir.path().join("table.csv"), "3")?;
+    /// let store: Store = Store::new(dir.path(), RelPath::new("selo.lock")?);
+    /// store.record(
+    ///     Record::new(())
+    ///         .output(RelPath::new("table.csv")?)
+    ///         .source(RelPath::new("raw.csv")?),
+    /// )?;
+    ///
+    /// // `raw.csv` from `table.csv` would close a cycle.
+    /// let next = Record::new(())
+    ///     .output(RelPath::new("raw.csv")?)
+    ///     .source(RelPath::new("table.csv")?);
+    /// assert!(matches!(store.validate(&next), Err(RecordError::Cycle(_))));
+    ///
+    /// // A plot that does not exist yet is fine.
+    /// let plot = Record::new(())
+    ///     .output(RelPath::new("plot.pdf")?)
+    ///     .source(RelPath::new("table.csv")?);
+    /// store.validate(&plot)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RecordError`] if the record has no outputs, tracks the
+    /// lockfile, or would create a dependency cycle, or if the lockfile
+    /// cannot be read.
+    pub fn validate(&self, record: &Record<M>) -> Result<(), RecordError> {
+        self.check_tracking(record)?;
+        self.load()?.unwrap_or_default().check_record(record)
+    }
+
+    fn check_tracking(&self, record: &Record<M>) -> Result<(), RecordError> {
+        if record.outputs.is_empty() {
+            return Err(RecordError::NoOutputs);
+        }
+        if record.outputs.contains(&self.lockfile) || record.sources.contains(&self.lockfile) {
+            return Err(RecordError::TracksLockfile(self.lockfile.clone()));
+        }
         Ok(())
     }
 
