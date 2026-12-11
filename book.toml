@@ -1,0 +1,12 @@
+[book]
+title = "The selo Guide"
+description = "Content-hashed provenance lockfiles with dependency tracking for generated files."
+src = "docs"
+
+[build]
+build-dir = "target/book"
+
+[output.html]
+git-repository-url = "https://github.com/binado/selo"
+edit-url-template = "https://github.com/binado/selo/edit/main/{path}"
+site-url = "/selo/"
