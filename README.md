@@ -6,6 +6,8 @@ The library lives in [`crates/selo`](crates/selo). Its
 [README](crates/selo/README.md) covers usage, the lockfile format and the
 non-goals.
 
+[Read the guide](https://binado.github.io/selo/) · [Rust API reference](https://docs.rs/selo/)
+
 ## Setup
 
 Install [Rust](https://rustup.rs/) 1.85 or newer and
@@ -37,6 +39,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo build --workspace --all-features
 ```
+
+To build the guide, run `mise run book`. The output is in `target/book`.
+For a live preview, run `mise run serve`.
 
 ## License
 

@@ -1,5 +1,6 @@
 [tools]
 prek = "latest"
+"github:rust-lang/mdBook" = "0.5.4"
 
 [hooks]
 postinstall = "prek install"
@@ -24,6 +25,14 @@ run = "cargo check --workspace --all-targets --all-features"
 
 [tasks.doc]
 run = 'RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --lib'
+
+[tasks.book]
+description = "Build the mdBook guide"
+run = "mdbook build"
+
+[tasks.serve]
+description = "Serve the mdBook guide locally"
+run = "mdbook serve --open"
 
 [tasks.ci]
 description = "Run formatting, lint, tests, build, and docs"
